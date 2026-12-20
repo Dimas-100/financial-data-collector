@@ -248,3 +248,101 @@ def test_the_usual_capex_concept_wins_over_other_ppe():
     f = lambda c, v: Fact("us-gaap", c, "USD", "2025-01-01", "2025-12-31", v, 2025, "FY", "10-K", "2026-02-01", "k25")
     out = S.rebuild([f("PaymentsToAcquirePropertyPlantAndEquipment", 40.0), f("PaymentsToAcquireOtherPropertyPlantAndEquipment", 30.0)], load_rules())
     assert [(i.line_item, i.value) for i in out] == [("capex", 40.0)]
+
+
+# ---- gross profit computed when no GrossProfit is filed (2026-11-27: Lilly, Waste Management, Amazon)
+
+def _dur(concept, start, end, value, fp, form, filed, accn, fy=2026):
+    return Fact("us-gaap", concept, "USD", start, end, value, fy, fp, form, filed, accn)
+
+
+def test_gross_profit_is_revenue_less_cost_when_none_is_filed():
+    facts = [
+        _dur("Revenues", "2026-07-01", "2026-09-30", 24_397.0, "Q3", "10-Q", "2026-10-29", "q3"),
+        _dur("CostOfGoodsAndServicesSold", "2026-07-01", "2026-09-30", 3_933.0, "Q3", "10-Q", "2026-10-29", "q3"),
+        _dur("Revenues", "2025-01-01", "2025-12-31", 65_000.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("CostOfGoodsAndServicesSold", "2025-01-01", "2025-12-31", 11_000.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+    ]
+    out = {(i.line_item, i.period_kind, i.period_end): i for i in S.rebuild(facts, load_rules())}
+    q = out[("gross_profit", "quarter", "2026-09-30")]
+    assert (q.value, q.is_derived, q.concept, q.period_start) == (20_464.0, True, "CostOfGoodsAndServicesSold", "2026-07-01")
+    assert (q.fiscal_year, q.fiscal_quarter, q.filed, q.accn) == (out[("revenue", "quarter", "2026-09-30")].fiscal_year, 3,
+                                                                  "2026-10-29", "q3")
+    a = out[("gross_profit", "annual", "2025-12-31")]
+    assert (a.value, a.is_derived) == (54_000.0, True)
+
+
+def test_a_filed_gross_profit_is_never_replaced():
+    facts = [
+        _dur("Revenues", "2025-01-01", "2025-12-31", 100.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("CostOfRevenue", "2025-01-01", "2025-12-31", 30.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("GrossProfit", "2025-01-01", "2025-12-31", 65.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+    ]
+    gp = [i for i in S.rebuild(facts, load_rules()) if i.line_item == "gross_profit"]
+    assert [(i.value, i.concept, i.is_derived) for i in gp] == [(65.0, "GrossProfit", False)]
+
+
+def test_computed_gross_profit_takes_the_later_filing_and_first_public_date():
+    facts = [
+        _dur("Revenues", "2025-01-01", "2025-12-31", 100.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("CostOfRevenue", "2025-01-01", "2025-12-31", 30.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("CostOfRevenue", "2025-01-01", "2025-12-31", 32.0, "FY", "10-K", "2027-02-10", "k26", fy=2026),
+    ]
+    out = {(i.line_item, i.period_kind): i for i in S.rebuild(facts, load_rules())}
+    gp = out[("gross_profit", "annual")]
+    assert (gp.value, gp.filed, gp.accn) == (68.0, "2027-02-10", "k26")
+    # public once both lines were: the revenue and the cost both first appeared on 2026-02-12
+    assert gp.first_filed == max(out[("revenue", "annual")].first_filed, out[("cost_of_revenue", "annual")].first_filed)
+
+
+@pytest.mark.parametrize("revenue,cost,cost_start", [
+    (100.0, -5.0, "2025-01-01"),      # a negative cost is a tagging or differencing error, not a cost
+    (0.0, 10.0, "2025-01-01"),        # no revenue: no gross profit to state
+    (100.0, 30.0, "2025-01-02"),      # the two lines do not cover the same days
+])
+def test_no_gross_profit_from_inputs_that_do_not_fit(revenue, cost, cost_start):
+    facts = [
+        _dur("Revenues", "2025-01-01", "2025-12-31", revenue, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("CostOfRevenue", cost_start, "2025-12-31", cost, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+    ]
+    assert not [i for i in S.rebuild(facts, load_rules()) if i.line_item == "gross_profit"]
+
+
+def test_operating_income_is_never_computed_from_other_lines():
+    # pretax - NonoperatingIncomeExpense is operating income only where the filer's nonoperating line holds every
+    # item below it; at 10 of 34 warehouse filers checked on 2026-11-27 it leaves interest out, so it is not derived
+    facts = [
+        _dur("Revenues", "2025-01-01", "2025-12-31", 100.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("NonoperatingIncomeExpense", "2025-01-01", "2025-12-31", -4.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+        _dur("IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+             "2025-01-01", "2025-12-31", 40.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+    ]
+    assert not [i for i in S.rebuild(facts, load_rules()) if i.line_item == "operating_income"]
+
+
+def test_rnd_excluding_acquired_ipr_and_d_is_the_rnd_line_when_the_usual_concept_is_missing():
+    # Lilly tags its R&D line this way since its 2023 Q3 10-Q (acquired IPR&D is its own line)
+    facts = [_dur("ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost", "2025-01-01", "2025-12-31", 4_247.0,
+                  "FY", "10-K", "2026-02-12", "k25", fy=2025)]
+    out = [i for i in S.rebuild(facts, load_rules()) if i.line_item == "research_and_development"]
+    assert [(i.value, i.concept) for i in out] == [(4_247.0, "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost")]
+
+
+def test_the_usual_rnd_concept_wins():
+    facts = [_dur("ResearchAndDevelopmentExpense", "2025-01-01", "2025-12-31", 50.0, "FY", "10-K", "2026-02-12", "k25", fy=2025),
+             _dur("ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost", "2025-01-01", "2025-12-31", 45.0,
+                  "FY", "10-K", "2026-02-12", "k25", fy=2025)]
+    out = [i for i in S.rebuild(facts, load_rules()) if i.line_item == "research_and_development"]
+    assert [(i.value, i.concept) for i in out] == [(50.0, "ResearchAndDevelopmentExpense")]
+
+
+def test_sales_under_contracts_give_way_to_the_whole_revenue_they_are_part_of():
+    """Berkshire tags both: contract sales leave out its insurance premiums. A smaller figure under the wider name
+    (an old filing's) does not replace them, and a period with one of the two keeps it."""
+    part, whole = "RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues"
+    facts = [_dur(c, f"{y}-01-01", f"{y}-12-31", v, "FY", "10-K", f"{y + 1}-02-20", str(y), fy=y)
+             for y, c, v in ((2023, part, 10.0), (2024, part, 20.0), (2024, whole, 33.0), (2025, part, 30.0),
+                             (2025, whole, 9.0))]
+    rules = [ConceptRule("revenue", "income", "duration", "us-gaap", c, p) for p, c in ((1, part), (2, whole))]
+    got = {i.period_end: (i.value, i.concept) for i in S.rebuild(facts, rules) if i.period_kind == "annual"}
+    assert got == {"2023-12-31": (10.0, part), "2024-12-31": (33.0, whole), "2025-12-31": (30.0, part)}

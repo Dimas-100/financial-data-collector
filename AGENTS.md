@@ -1,116 +1,151 @@
 # AGENTS.md — financial-data-collector
 
-Guidance for any coding agent working in this repo. `CLAUDE.md` points here.
+Guidance for any coding agent working in this repo. `CLAUDE.md` points here, so this file loads into every session:
+it holds only the rules, the hazards and which doc to open. How a module, step, table or view works goes in its doc
+under `docs/`, in the same commit as the code; do not add it here.
 
 ## What this is
 
 A local SQLite warehouse (`data/warehouse.db`) for brokerage positions, cash, transactions,
 daily prices and full as-reported SEC financial statements, filled by `fdc sync`. Other
 projects consume the database; this one owns collection and storage. Design spec:
-`docs/superpowers/specs/2026-09-25-financial-data-collector-design.md`. Implementation plan:
-`docs/superpowers/plans/2026-09-25-financial-data-collector.md`.
+`docs/superpowers/specs/2026-09-25-financial-data-collector-design.md`. Implementation plans:
+`docs/superpowers/plans/`, one per piece of work, dated in the file name (newest last).
+
+From those it builds valuations and scores, proposals for waiting cash (the weekly split), the Fidelity accounts'
+return line, his picks against a benchmark, a checker of its own figures, and one Excel workbook per name.
+
+## Which doc to open
+
+Open the one for the job before you change code there or query its tables. `grep -l name docs/*.md` finds a table, view
+or module that is not listed.
+
+| Working on | Open | Tables and views described there |
+|---|---|---|
+| A sync step, its order, message or status; the inbox; the console | [sync.md](docs/sync.md) | `sync_runs`, `sync_status`, `ingested_files`, `securities`, `accounts`, `connections` |
+| A collector, a connection, which symbols are collected, prices | [collecting.md](docs/collecting.md) | `prices`, `daily_bars`, `macro_observations`, `fund_snapshots`, `earnings_events`, `estimate_snapshots`, `current_reports`, `news_headlines`, `news_wire`, `intraday_quotes` |
+| SEC filing documents; figures read from a company's own reports | [filings.md](docs/filings.md) | `filing_documents`, `report_facts`, `report_documents` |
+| Statement lines, share counts, share splits, valuation, company size | [statements.md](docs/statements.md) | `sec_facts`, `financial_line_items`, `financials_*`, `statement_lines`, `company_lines`, `share_splits`, `open_holds`, `open_findings`, `warehouse_freshness`, `valuation_daily`, `valuation_latest`, `business_periods`, `company_size` |
+| The engine: scores, bands, drops and their causes | [engine.md](docs/engine.md) | `valuation_scores`, `own_volatility`, `price_moves`, `band_history`, `business_price`, `valuation_ranges`, `forward_earnings`, `earnings_mix` |
+| What a stock page's chart draws | [charts.md](docs/charts.md) | `price_range_52w`, `earnings_reactions`, `price_levels`, `trend_lines`, `moving_averages`, `price_distances`, `relative_moves` |
+| The weekly split, gates, the week score, the targets file, exits | [split.md](docs/split.md) | `allocation_proposals`, `allocation_lines`, `allocation_targets`, `holding_bands`, `candidate_bands`, `sell_facts` |
+| Holdings, returns, exposure, small bets | [portfolio.md](docs/portfolio.md) | `positions_latest`, `transactions`, `holdings_daily`, `cash_daily`, `portfolio_daily*`, `unexplained_daily`, `portfolio_returns`, `portfolio_return_summary`, `portfolio_flows_yearly`, `exposure_figures`, `exposure_breakdown`, `position_share_daily`, `household_shares`, `speculation_share` |
+| A company's tracked figures, falsifier watches, rivals; decision D8 | [figures.md](docs/figures.md) | `company_figures`, `falsifier_watch`, `ledger_problems`, `reason_watch`, `watch_points`, `peer_comparison` |
+| Checkpoints of his decisions | [checkpoints.md](docs/checkpoints.md) | `checkpoints`, `checkpoint_start` |
+| The news log | [news-log.md](docs/news-log.md) | `news_log` |
+| His picks and purchases against the benchmark | [scoreboard.md](docs/scoreboard.md) | `pick_outcomes`, `pick_problems`, `scoreboard_daily`, `scoreboard_lines`, `scoreboard_start` |
+| The checker, its holds and thresholds | [checker.md](docs/checker.md) | `check_runs`, `check_findings` |
+| investing's feed files, the Excel workbooks | [export.md](docs/export.md) | |
+| The S&P 500's long history | [market-history.md](docs/market-history.md) | `history_*`, `market_today`, `market_index_closes`, `shiller_monthly` |
+
+Ready-made queries are in [QUERIES.md](docs/QUERIES.md), setting up a connection in [connections.md](docs/connections.md).
+What a migration did is in its own header (`src/financial_data_collector/migrations/`).
 
 ## Rules
 
-- **Privacy.** `data/`, `inbox/`, `config.toml`, `.env`, `watchlist.txt` are gitignored and must stay so.
-  Fixtures are synthetic: invented account names, invented quantities, widely held symbols only.
-  Never paste a real balance, label or credential into code, tests, docs or commit messages.
-  `tests/test_privacy.py` is the gate.
-- **Store owns SQL.** Only `store.py` (and `migrate.py`, `readonly.py`) execute SQL. Adapters and
-  collectors produce dataclasses from `models.py`.
-- **Schema changes are migrations.** Add `migrations/NNNN_name.sql`; never edit an applied file.
-  New statement line items are seed edits in `seeds/concept_map.csv`, not code.
+- **Privacy.** `data/`, `inbox/`, `config.toml`, `.env`, `watchlist.txt` are gitignored and must stay so: this repo
+  is public. Fixtures are synthetic: invented account names, invented quantities, widely held symbols only. Never
+  paste a real balance, label or credential into code, tests, docs or commit messages. `tests/test_privacy.py` is
+  the gate.
+- **A key is never in the repo, the database, a log or a message.** Connections keep keys in the key store (or
+  `.env`); every message from a fetcher passes through `connections/redact.py`. Tests use `MemoryKeyStore`;
+  `conftest.py` keeps them off the real one.
+- **Store owns SQL.** Only `store.py` (and `migrate.py`, `readonly.py`) execute SQL. Adapters and collectors produce
+  dataclasses from `models.py`.
+- **Schema changes are migrations.** Add `migrations/NNNN_name.sql`; never edit an applied file: a warehouse records
+  only the version number, so it would never see the edit. New statement line items are seed edits in
+  `seeds/concept_map.csv`, not code.
+- **A view's columns are a contract.** Claude OS and investing read the views by column name and cannot import this
+  repo. Only add columns, at the end; before renaming, dropping or redefining one, change its readers.
 - **No network in tests.** Collectors take `fetch` (and `yf`, `sleep`) as parameters.
-- **Idempotent steps.** Re-running `fdc sync` with nothing new must not change data rows (one exception, by design: a
-  proposal that held money back is scored again once its cash date is a week old). Derived tables are rebuilt from scratch by `derive` and are never a source of truth. Records are the exception: `check_findings` and the weekly split's `allocation_*_raw` are kept as written (a run only adds or closes a row), because what they were built from is not kept.
-- **The cockpit is a consumer.** `export` writes investing's feed files in investing's shapes; never change those shapes without changing the cockpit first.
 - **New feeds live here**, not in consumer projects.
-- **A key is never in the repo, the database, a log or a message.** Connections keep keys in the key store (or `.env`);
-  every message from a fetcher passes through `connections/redact.py`. Tests use `MemoryKeyStore`; `conftest.py`
-  keeps them off the real one.
-- **The checker imports nothing it checks.** `check/` reads the warehouse only through `Store.check_*` methods and
-  imports nothing from `derive/`, `statements.py` or the collectors (except `http`), so it cannot share their bugs.
-  Its outside questions (SEC, Yahoo, Tiingo) are read-only GETs through an injected `fetch`/`outside`; tests never
-  touch the network. A hold only ever blanks what a view serves (`valuation_latest`, `valuation_scores`, `allocation_proposals` / `allocation_lines`); raw tables are not changed by it.
-- **The split proposes, never orders.** `derive/split.py` writes proposals of how waiting cash is shared in an account; it never
-  places or sizes an order, proposes a sale, moves money between accounts, passes the account's cash, gives a `hold` name a line, or
-  words a reason or note as a verdict on a name. It reads two optional owner files by configured path (the targets file, the
-  fund look-through folder), each ignored when missing; their names, never paths, reach a source. Fixtures are invented.
-- **The exposure figures compute here and are read elsewhere.** `derive/exposure.py` publishes the five figures a
-  portfolio page shows (`exposure_figures`), the book page's six-way breakdown (`exposure_breakdown`, `derive/breakdown.py`, pure, from the same books) plus the `trading_days` calendar, in the `derive` step, because none of
-  them reads a valuation score and the page must light up on a sync whose scores were held. Three rules hold:
-  every figure is built only from the configured accounts the warehouse records as being at **Fidelity** (a
-  household total may include a trading account, concentration math may not - the owner's rule); every figure
-  names its `base` and never mixes two; and `line_pct` comes from the owner's targets file and is NULL where his
-  rulebook draws none - inventing a threshold there would write philosophy into a meter.
-- **An exposure alias is not an identity.** `symbols.exposure_alias` joins a fund constituent to the US line it is
-  exposure to (Alphabet's two classes, eight foreign listings). It is for the look-through path only.
-  `canonical()` must never reach it: mapping `GOOG` onto `GOOGL` there would rewrite a real GOOG holding in the
-  warehouse. `planned` entries of the targets file are read the same way - only for the plan's lines, never into
-  `Targets.entries`, which is what funds an account.
-- **The console only reads.** `fdc console` opens the store once to apply pending migrations, as every command
-  does; every refresh after that is a read. The only writer it causes is the `fdc sync` subprocess it starts.
-  Strings from outside (a step's message, a path, a service's error) reach the screen as `Text`, never as bare
-  strings: Textual reads a bare string's brackets as markup.
+- **Idempotent steps.** Re-running `fdc sync` with nothing new must not change data rows. The four exceptions, by
+  design, are in [sync.md](docs/sync.md). Derived tables are rebuilt from scratch and are never a source of truth.
+- **Records are never rewritten.** `check_findings`, `allocation_proposals_raw`, `allocation_lines_raw`,
+  `scoreboard_start_raw`, `band_history_raw`, `news_log_raw`, `checkpoints_raw` and `checkpoint_start_raw` cannot be
+  rebuilt, because what they were built from is not kept. A run adds a row or closes one, never recomputes a past
+  one.
+- **Raise `split.RULES_VERSION`** with any change that would split the same cash differently, or to `holding_band`
+  or the scores' band or percentile rule: it is stamped on every proposal and band record, and is how an old one is
+  told apart.
+- **The checker imports nothing it checks**, so it cannot share its bugs: nothing from `derive/`, `statements.py` or
+  the collectors. A hold only blanks what a view serves; it never changes a raw table.
+- **The split proposes, never orders.** It never places or sizes an order, proposes a sale, moves money between
+  accounts, passes the account's cash, or words a reason as a verdict on a name. A `hold` name, a name its gates bar
+  and a name whose exit stands get no line.
+- **His call comes first (decision D8).** Until a name is past his own call (a line of his picks journal, or a place
+  in his plan), nothing of its thesis, falsifiers or suggested scores is published, in `company_figures` and
+  `falsifier_watch` or in a workbook, so the system's argument never reaches him before his own. Merely holding the
+  name is not a call. `derive/his_call.py` is the one place that decides; add no second copy and no way round it.
+- **One rule says which file is a name's**: an upper-case ticker stem (`symbols.ticker_stem`,
+  `exits.status_symbol`). `<T>-close.json`, `<T>.data.json` and a lower-case folder are no name.
+- **Exposure and returns count only accounts at Fidelity.** A household total may include a
+  trading account, concentration math may not (the owner's rule). Every exposure figure names its `base`, and
+  `line_pct` stays NULL where his rulebook draws no line: a threshold invented there would put philosophy into a
+  meter.
+- **An exposure alias is not an identity.** `symbols.exposure_alias` is for the fund look-through only.
+  `canonical()` must never reach it: mapping `GOOG` onto `GOOGL` there would rewrite a real holding.
+- **Investing reads the export.** Its skills read `data/prices.json`, `dividends.json` and `fundamentals.json`:
+  never change a shape without changing its readers there first.
+- **A workbook is a view.** It is written whole or not at all, outside every repo, and nothing reads one back. It
+  never holds his reason or scores, an account's name or number, or a transaction's description. `export/xlsx.py` is
+  the writer: add no spreadsheet dependency.
+- **The console only reads.** Its one writer is the `fdc sync` it starts. Text from outside reaches the screen as
+  `Text`: Textual reads a bare string's brackets as markup.
+- **Data only.** Views carry figures, codes and counts, never a verdict; the reader words them.
 
-## Layout
+## Hazards
 
-```
-src/financial_data_collector/
-  cli.py            fdc init | sync | import | status | query | export | check | mcp | connect | connections | disconnect | accounts | console
-  sync.py           runs steps connections -> ingest -> prices -> macro -> sec -> funds -> earnings -> derive -> export -> check -> engine, logs sync_runs (with origin), keeps the heartbeat, the engine step runs `engine.run`, the re-check of the `scores` check alone, then `split.run` (only when the engine was not skipped and that re-check had no errors; else `; split: score re-check failed`, nothing written), then the `split` check alone on what the split wrote (even when `split.run` raised: the step is then `error`, its message `; split: <Error>: <message>; split checks: ...` and the traceback's tail); its message ends `; checks: ...; split: N new, N replaced, N spent (notes: <the run's notes>); split checks: H holds, W warnings, E errors` or `; split: <why skipped>` (the notes hold keys and counts only, on one line), exit codes (1 when every network step that ran failed; a skipped connections, macro, funds or earnings step is left out)
-  heartbeat.py      data/sync.heartbeat.json: the running sync's step, progress line, pid and origin; wait_for_turn() for a second sync
-  console/          model.py (read-only Overview), schedule.py (Windows Task Scheduler reader), actions.py (one fdc sync subprocess), report.py (rich, --once), app.py (Textual screen)
-  connections/      names.py (labels, kinds, external keys), keys.py (key store / .env), snaptrade.py + simplefin.py (read-only fetchers -> models), service.py (connect / disconnect / run), redact.py
-  derive/           history.py (replay -> holdings_daily, cash_daily, lots, realized_gains, reconciliation, unexplained_daily), valuation.py (valuation_daily), sources.py (pure builders of the `sources` lists engine rows carry: filing links built from CIK + accession, safe feed links), engine.py (the `engine` step's orchestrator: waits for a check run covering the newest derive, reads open holds as missing values (`apply_holds`, `price_holds`, `held_bars`; `held_adjusted_bars`: closes adjusted over every final bar, then held dates dropped), one row per symbol and metric -> valuation_scores_raw, each symbol's drops -> price_moves; `EngineReport.checked_at` = the covering check run's finish, which the step hands to `split.run`), shape.py (pure price shape: off the 52-week high, vs the 200-day average, the week against the market and sector funds), scores.py (pure: `percentile` (mid-rank), `band` (`HIGH_IS_PREMIUM` / `HIGH_IS_CHEAP`), `ev_ebit`, `history_scores`: P/E, P/FCF, P/S, EV/EBIT and yield against the company's own 5-year history; `implied_growth`, `cagr`, `fundamental_scores`: ten fundamentals with no band; `read_insider`: the sibling `data/insider.json` feed, read once per run; `fund_scores`: a fund's P/E and yield against its own snapshots, expense ratio), moves.py (pure: `find_moves`: a day down `drop_day`, a week down `drop_week`, or a day down and `excess_sd` of its own sd below the market; `add_causes`: earnings, 8-K (`ITEM_LABELS`), market, sector, news, else "no cause found"), split.py (the weekly split; `holding_band` (pure: a holding's one band from its primary scores, `PRIMARY_COMPANY` pe, p_fcf, ev_ebit, ps / `PRIMARY_FUND` pe, dividend_yield, each counted only when `ok` with a band; fewer than 2 -> usual, more than half premium -> premium, none premium and more than half cheap -> cheap unless a company's two margin changes are both known and falling; reason codes `held:` `unsupported:` `no_history:` `missing:` `one_metric` `no_metrics` `premium_by:` `cheap_by:` (metrics joined with `+`, `cheap_by:pe+p_fcf`: no code holds a comma, as a line's reasons are stored comma-joined; a `sleeve_cut:` label's commas become `+` too) `quality_falling` `quality_unknown` `disagree`; `household_of` (pure: the counted accounts' positions and cash -> `Household`: total, each name's `direct` dollars and its `indirect` dollars through funds with a look-through file; a fund without one is a direct holding of itself; `fund_values`: every held fund's dollars; `untyped`: symbols of unknown or missing type with no file, in `funds` for the caps, their lines `type_unknown`); `with_pending` (pure: another account's open lines added as pending holdings the way household_of counts a holding; the total grows only by lines of an account whose cash is not counted); `cap_used` (a cap's name already held: direct, via files, a fund's own value when the cap is on a fund with a file, and every held fund without a file at the largest weight of the name in any file); `plan_split` (pure: one account's waiting cash -> `SplitPlan(lines, waits, notes)` of `models.SplitLine`; percent gap target% x base - held, top max% x base - held; ratio gap target x via-funds - direct, household-wide; money by gap x tilt, progressive filling inside every band top, sleeve max (its members in the account) and cap (household-wide; a fund line counts its file's weight of the name, a fund with no file the largest weight in any file, `look_through_assumed`); floored to whole dollars, lines under `min_line` folded into the largest line within its room, and when no line reaches `min_line` everything placed folded into the largest share (ties alphabetical) within its room, waiting if still under it; the rest waits; never more than the cash, never a `hold` (any hold entry of the name in the account) or unknown rule; notes `duplicate` `hold` `unknown_rule` `no_look_through` `at_or_over_target` `no_cash` `under_min` `sleeve_cut:` `cap_cut:` `band_top`; `run` (the lifecycle, the only part that reads: targets file, look-through folder, Store `split_*` reads (`split_buys_between` too) and `open_proposal_keys`; called by the engine step after the scores' re-check; skipped touching nothing with no targets file, an unreadable one or no `[allocation.accounts]`; per account (sorted keys) by its newest USD cash row: first proposal at `min_new`, an open one replaced by `min_new` more cash or closed `spent` by $1 less, or by a `buy` of a holding (not a money market fund) dated after its cash_date and on or before the newest cash row's date (then a new proposal for all the cash if it is at least `min_new`, in the same run), after a spent one the next needs `min_new` above min(closing cash, lowest since the closing day); a new proposal counts every other account's open lines as pending holdings (caps hold across accounts; its own replaced lines do not count); funds: typed `FUND_TYPES`, or a look-through file with an unknown or missing type; any other unknown or missing type is `untyped`; `household_rows`: investment accounts only (a positions snapshot; cash-only accounts neither counted nor noted), kept when their newest positions date is within `household_days` of the newest of any account, a kept account's cash counted only when its own row is that fresh, both counted in notes, then `household_of`; line sources: targets entry by file name and the account it is filed under, deciding score rows, tilt; same cash writes nothing; an account with no entries ("no targets for <key>"), no cash row, a cash row older than its newest positions ("<key>: cash row older than its positions"; no positions: any row counts), or named on one label with another gets none, and an open proposal it, or a key no longer configured, has stays open with a note naming the key ("; its open proposal stays open")) -> `SplitReport`))
-  derive/week.py    the week score (pure; spec addendum 2026-10-31): `week_score` (destinations -> score 0-10 from BASE 7, cheap up to +3 and premium up to -6 by gap share, an unexplained drop of a destination of 10%+ of the gap -1 each (at most -2); verdict go / half / hold from `go_from` / `half_from`; guards `waited` (`max_wait_weeks`) and `under_and_cheap` (the largest gaps making up half the gap all cheap); `parts` {sign, code, symbol, text} worded here, never "buy"), `unexplained_drop` (the newest move with first cause `none` in the 14 days to the cash date). split.py's `_new_proposal` scores the account's `destinations` (plan_split's own candidates) and splits cash x fraction; `run` re-scores a held-back open proposal once its cash date is RESCORE_DAYS (7) old and carries `waiting_since` while each proposal replaces, or follows a spent one leaving `min_new`, of one that held money back; `publish` (first in `run`, whatever is skipped) rebuilds `holding_bands_raw` (`band_rows`) and `allocation_targets_raw` (`target_rows`, through `entry_gap`, the gap and top plan_split uses)
-  derive/targets.py the weekly split's two optional owner files, config `[allocation]`: `read_targets` (the targets file -> `models.Targets`: entries with a 0.75x..1.25x band when none is given, sleeves, caps, all in percent (15.0 = 15%) as the file writes them, a `direct_passive_ratio` target a plain ratio; what it skips goes in `problems`; keeps the file name only, never the path; None when the file is missing, ValueError when unreadable or nested too deeply; an integer too large for a float is no number) and `read_look_through` (`<FUND>.csv` -> {fund: {held symbol: fraction}})
-  check/            the independent checker: __init__.py (CHECKS, CheckContext, run_check), findings.py (Finding), offline.py (fresh, impossible, gaps, closes, recompute; thresholds in config `[check]`), filings.py (SEC lists a filing the warehouse lacks), outside.py (prices2, figures: a second price source and outside statement figures; free cash flow against Yahoo's four statement quarters ending on our TTM's period end (`_yahoo_fcf`; "Purchase Of PPE" may hold, "Capital Expenditure" only warns), never Yahoo's levered `freeCashflow`), calendar.py (NYSE trading days), engine.py (`scores`: holds a score with no sources, a link not built the way SEC's are, a percentile outside 0..100 or a band its percentile does not give, by the checker's own band rule; field `score:<metric>`; a fund's `ok` snapshot score no fund can have (P/E at or below 0 or above 200, yield above 0.25, expense ratio above 0.03) is held there too, the value in the evidence; `ENGINE_CHECKS` = `models.ENGINE_CHECK_NAMES`, `scores` and `split`: the `engine` step re-runs `scores` right after the engine writes and `split` right after the split writes, and a test ties each name to one of those runs), split.py (`split`: each OPEN raw proposal (`Store.check_split_rows`) is held when its lines add up to more than the cash (half a cent over) or than cash x its `fraction`, its fraction is not its verdict's (go 1, half 0.5, hold 0; the checker's own table), a line is not a whole number of dollars of at least 1, a line goes to a name the targets file marks `rebalance` exactly `hold` in that account (or whose `rebalance` is present but not trades / contributions / hold), to a name that account has no entry for (a `pct_of_brokerage` entry is known only under `brokerage`, wherever it is filed; a hold name counts under both), or the cash is not a number, or is not the account's USD cash row on its cash_date (half a cent; `Store.check_split_cash`, the key mapped through `[allocation.accounts]`; no row or no mapping: a warn), or has no sources (not a non-empty JSON list of records with a kind and a label); a missing or unreadable targets file (nested too deeply too; a number too large for a float is no number) is a warn ("cannot check hold names") while a proposal is open; reads the targets file with its own code, not `derive/targets.py`; one finding per proposal with every fault in its message, field `proposal:<id>`, symbol the account key, `date_from` the cash date; a closed proposal gets none); imports nothing from derive/, statements.py or the collectors
-  export/cockpit.py prices.json / dividends.json / fundamentals.json for the investing cockpit
-  ingest.py         inbox routing by file signature; SnapTrade folder walk; hash-based idempotency; `read_news` / `ingest_news` (the sibling news feed's headlines)
-  adapters/         fidelity_positions.py, fidelity_history.py, snaptrade.py -> models.Snapshot / TransactionRow
-  collectors/       prices.py (Tiingo|yfinance), macro.py (FRED: CPI, core CPI, the Fed range, 10-year, unemployment; needs FRED_API_KEY), sec_cik.py (SEC's company ticker map, and its fund ticker list `company_tickers_mf.json`), sec_facts.py (EDGAR company facts; a symbol of unknown type with no CIK that is on SEC's fund list is typed `etf`, or `mutual_fund` when five letters ending in X), yahoo.py (the `YahooClient` seam over yfinance, `default_client()`), funds.py (daily fund snapshots: P/E, yield, expense ratio; a `[fund_proxies]` ETF stands in when a fund has none), earnings.py (report dates from SEC 8-K item 2.02, EPS and surprise from Yahoo, merged by plain rules; daily EPS estimate snapshots)
-  sectors.py        SECTORS (the eleven sector names), DEFAULT_SECTOR_ETFS (the fund that stands for each; config `[benchmarks]` builds on them), and `assign_sectors` (a company's sector: the sibling classifications feed, else its SEC SIC code through `seeds/sic_sector.csv`; an unreadable feed keeps the sectors it gave)
-  statements.py     facts + concept_map -> financial_line_items (annual, quarter, YTD differencing, derived Q4)
-  store.py          Store: every write; migrate.py: migrations, seed, generated wide views
-  readonly.py       SQL guard + mode=ro connection; mcp_server.py: schema/query/status tools
-  migrations/*.sql  0001 tables, 0002 views, 0003 derived tables + TTM/history views, 0006 connections, 0007 unexplained_daily, 0008 sync_runs.origin, 0009 sec_facts(filed) index, 0010 macro_observations, 0011 prices.final + valuation status columns, 0012 check_runs + check_findings, 0013 valuation_latest applies holds, 0014 securities.benchmark, 0015 fund_snapshots + securities.last_fund_fetch, 0016 earnings_events + estimate_snapshots + securities.last_earnings_fetch / sic, 0017 securities.sector / sector_source, 0018 current_reports + news_headlines, 0019 valuation_scores_raw + the valuation_scores view, 0020 price_moves, 0021 an index of open holds (check_findings by symbol), 0022 allocation_proposals_raw + allocation_lines_raw + their hold-applying views, 0023 the week score's columns + holding_bands_raw / allocation_targets_raw and their views;  seeds/concept_map.csv, seeds/sic_sector.csv
-```
+- **A stored close has two bases.** Tiingo's is as traded; yfinance's is split-adjusted as of its fetch. Code in
+  `derive/` and `export/` passes a symbol's bars through `derive/adjust.traded_closes` once, first, with splits from
+  `Store.splits_of`; raw SQL over `prices` sees them mixed. Never read `prices.adj_close`: it is spliced across
+  fetches. For returns read `adjusted_closes` (split- and dividend-adjusted).
+- **Read the view, not its `_raw` table.** An open hold of the checker blanks a value in the view; the raw table still
+  shows it. A NULL is never zero: it is held, missing or unsupported, and `status` or `hold_ids` says which where the
+  view has them.
+- **`value` in `company_lines` is as filed.** Compare share counts and per-share figures across years with
+  `value_split_adjusted`. `currency` marks a figure already converted to dollars.
+- **`financials_*` has one row per company, under one symbol**: Alphabet is `GOOG` there and `GOOGL` has none. Go
+  through `securities.cik`, or read `statement_lines`.
+- **A skipped engine step leaves old rows in place.** The engine runs only once a full, error-free check covers the
+  newest `derive`. Until then scores, bands, the split, figures and the news log stay as last built; the step's
+  message in `sync_runs` says what it waits for.
+- **`main` in the main checkout is live.** Three scheduled tasks (sync, check, news) run that checkout against the real
+  warehouse, and opening the warehouse applies any pending migration, after a backup. A merge takes effect at the
+  next run.
+- **Units differ by table**, so check the column in its doc. Returns, yields, moves and `share` are fractions
+  (0.0121 = 1.21%); the targets file, `weight_pct`, `surprise_pct` and a growth watch's threshold are percent
+  (15.0 = 15%).
+- **`unexplained_daily.amount` is money moved, not growth**, most often a deposit the feed has not posted yet.
+- **The test environment imports the main checkout.** In a worktree, run the tests as shown under Commands, or they
+  test `main`'s source.
+- **Two copies that must change together**:
+  - `check/basis.py` and `derive/adjust.traded_closes` (`tests/test_check_basis.py` holds them together);
+  - `check/split.py`'s own reading of the targets and status files, and `derive/targets.py` / `derive/exits.py`;
+  - the `outlet_name` CASE of migration 0039, and `OUTLET_DOMAINS` / `RELEASE_WIRES` in `derive/news_log.py` (a
+    change is a new migration);
+  - `figures.YEAR_AGO_DAYS` and the 10 days written into the `business_periods` view (a test holds them together);
+  - the header of `derive/market_history.py` and [market-history.md](docs/market-history.md);
+  - `seeds/drawdown_names.csv` and `PEAKS` in `tests/test_market_history_seeds.py`.
 
-## Tables and views (start here when querying)
+## Market history
 
-- `positions_latest`, `holdings_history`, `account_values_daily`, `portfolio_daily` (household total plus `fidelity_total`)
-- `prices` (symbol, date, close, adj_close, dividend, split_factor)
-- `macro_observations` (series_id, obs_date, value, fetched_at; FRED's own units; series `CPIAUCSL`, `CPILFESL`, `DFEDTARL`, `DFEDTARU`, `DGS10`, `UNRATE`; a revision overwrites the row, "." values are not stored; Claude OS reads it, so keep the names)
-- `transactions` (typed: buy, sell, dividend, reinvest, contribution, withdrawal, interest, fee, transfer, other)
-- `financials_annual`, `financials_quarterly`, `financials_ttm` (one wide row per company per period; `has_derived_items` marks rows with computed values, `financial_line_items.is_derived` says which)
-- `valuation_daily` / `valuation_latest` (market cap, P/E, P/S, P/FCF, dividend yield per price date, using only filings available that day)
-- `holdings_daily`, `cash_daily`, `portfolio_daily_full` (replayed from transactions back to the first trade, re-anchored on snapshots; `basis` says which), `lots`, `realized_gains`, `reconciliation`
-- `unexplained_daily` (per account and day, the change no transaction or split explains, at least a dollar and not cancelled within a week: `cash`, `holdings` at the day's close, `amount`; most often a deposit the balance shows before the activity feed posts it. A consumer counts `amount` as money moved, not growth)
-- `sec_facts` (raw XBRL, every filing's value for every period), `financial_line_items` (shaped), `concept_map`
-- `check_runs` (one row per `fdc check` run: `run_id` (start to the millisecond plus six random hex digits, sortable), `started_at`, `finished_at`, `derive_run_id`, `checks_run`, `holds`, `warns` found by that run, `error`) and `check_findings` (what the checks found: `check_name`, `symbol`, `field` = a `valuation_daily` column, `*`, `score:<metric>` (a `SCORE_METRICS` name, from the `scores` check) or `proposal:<id>` (from the `split` check), `date_from`/`date_to`, `severity` `hold|warn|info`, `message`, `evidence` JSON, `first_seen`, `last_seen`, `cleared_at`; unique on check, symbol, field, date_from). An open hold (not cleared) covering a row NULLs its fields in `valuation_latest` and sets `status = 'held'` (only on a row that was `ok`); `valuation_daily` is never changed by a hold. `fdc check --summary` lists the open ones
-- `fund_snapshots` (symbol, date, trailing_pe, forward_pe, dividend_yield, expense_ratio, source, fetched_at; one row per fund per New York day from Yahoo, history starting the day the `funds` step first ran; `source` is `yfinance` or `proxy: X via yfinance` when an ETF named in `[fund_proxies]` supplied the P/E and yield; yields and expense ratios are fractions, 0.0121 = 1.21%; a re-run the same day changes nothing)
-- `earnings_events` (symbol, report_date, time_of_day `before_open|during|after_close` in New York time or NULL when only the day is known, accession, eps_expected, eps_reported, surprise_pct in percent as Yahoo gives it (6.74 = +6.74%), date_source `sec|yahoo`, time_source, eps_source; one row per report: the day is the filing date of the 8-K with item 2.02 when SEC lists one (its accession kept), else Yahoo's; EPS from Yahoo; an 8-K up to `MATCH_DAYS` (6) calendar days after Yahoo's day is the same report; old events are kept when SEC's and Yahoo's lists have moved past them, except a Yahoo-dated one with no reported EPS that Yahoo's non-empty list no longer shows, older than MATCH_DAYS: Yahoo moved it) and `estimate_snapshots` (symbol, date, period `0q|+1q|0y|+1y`, eps_avg, eps_low, eps_high, analysts, source, fetched_at; Yahoo's EPS estimates once per company per New York day, history starting the day the `earnings` step first ran)
-- `current_reports` (accession, cik, form `8-K|8-K/A`, filed, items as SEC writes them, "2.02,9.01"; every 8-K SEC's submissions list shows for a company, stored by the `earnings` step from the answer it already gets; kept as first stored, never rewritten) and `news_headlines` (symbol, date, title, outlet, url, published, feed_as_of, first_seen; the sibling `data/news.json` feed's headlines, kept by the `ingest` step; the url only when a plain https link; never article text or tags; inputs for drop causes)
-- `valuation_scores` (view; read this) / `valuation_scores_raw` (what the `engine` step built): one row per symbol and metric (`SCORE_METRICS`) at the symbol's newest final close: `value`, `percentile_5y`, `band` `cheap|usual|premium` or NULL, `status` `ok|held|unsupported|not_enough_history`, `status_reason`, `inputs` (the valuation_daily columns it was built from as `,pe,`; `,close,` for a price row), `sources` (JSON list of `{kind, label, date, ref[, period][, url]}`), `checked_at` (finish time of the check run that covered the derive it was built from). The engine runs only once a full, error-free check run covers the newest derive (else skipped, rows kept) and reads holds open at build time as missing (closes are adjusted over every final bar, then a held close is left out of every window, so a held ex-date's split still applies; one on the newest day holds the price rows). The view applies holds opened since, in `valuation_latest`'s style: an open hold covering the row's date whose field is `'score:' || metric`, one of `inputs`, or `*` (on a price row only from `prices2`, `impossible`, `closes`) blanks value, percentile and band, makes an `ok` row `held` with the messages as reason, and lists `hold_ids`; the raw table is never changed by a hold. Engine reads are `Store.engine_*`, `final_bars`, `open_holds`, `valuation_rows`, `ttm_rows`, `statement_filing` (the earliest 10-Q/10-K in `sec_facts` reporting a period end). Company history scores (`pe`, `p_fcf`, `ps`, `ev_ebit`, `dividend_yield`) have `inputs` = their own column plus `close` (`,pe,close,`, `,market_cap,close,` for ev_ebit; a `close` hold counts as `*` at build time) and carry `percentile_5y` over the symbol's own `ok`, unheld daily values of `history_years` and a band (`cheap` under `cheap_percentile`, `premium` over `premium_percentile`, mirrored for the yield). The ten fundamentals (`implied_growth`, `fcf_growth_5y`, `revenue_growth_5y`, `fcf_margin_change`, `op_margin_change`, `net_debt_ebitda`, `buyback_yield`, `last_surprise`, `estimate_change_30d`, `insider_net_90d`) have no percentile or band; `implied_growth` names `,market_cap,fcf_ttm,close,`, `buyback_yield` `,market_cap,close,`, `fcf_margin_change` `,revenue_ttm,fcf_ttm,`, `op_margin_change` `,revenue_ttm,`, the rest no inputs (only a `*` hold holds them); holds apply at build time as in the view. A fund (`etf`, `mutual_fund`, `fund`) also gets `pe` (trailing P/E), `dividend_yield` and `expense_ratio` from the newest `fund_snapshots` row dated on or before the day (`unsupported` "no fund snapshot yet" or "newest snapshot is from <date>" when more than `SNAPSHOT_MAX_AGE_DAYS` old), no inputs; `pe` and `dividend_yield` are ranked only among snapshots with the newest one's `source` and get a band only once those span `min_history_days` (else `not_enough_history`, "<N> days of its own snapshots; a band needs 365", value kept) and number at least `MIN_FUND_SNAPSHOTS` (200; else `not_enough_history`, "<N> snapshots of its own; a band needs 200"; short on both, the days reason). `insider_net_90d` and `estimate_change_30d` are `unsupported` when the insider feed's `as_of` or the newest estimate snapshot is more than `SNAPSHOT_MAX_AGE_DAYS` (7) before the day; the estimate's older snapshot must be 30-45 days before the newer. Their reads: `annual_statement_rows`, `earnings_events_of`, `estimate_rows` (one period's snapshots, ascending), `fund_snapshot_rows`
-- `price_moves` (symbol, date, span `1d|5d`, start_date, move (a fraction, -0.052), market_symbol / market_move and sector_symbol / sector_move (the funds' moves between the same two dates, NULL without both closes), excess_sd (1d: (move - market_move) / the sd of the 252 bars before, needs 120), triggers `drop_day,excess,drop_week` comma-joined, causes (JSON list of {kind, text, sources}: `earnings`, `filing`, `market`, `sector`, `news` in that order, or one `none` "no cause found"), sources, checked_at): the engine's drops of the last `moves_days`, on closes adjusted over every final bar then held dates dropped; a cause is only stated from a sourced fact. Reads: `earnings_events_of`, `current_reports_of`, `headlines_of`; written by `Store.replace_moves` (rows already right are not rewritten). No hold-applying view: a hold found after the build reaches the moves at the next sync's engine run
-- `allocation_proposals` / `allocation_lines` (views; read these) over `allocation_proposals_raw` / `allocation_lines_raw` (the weekly split's proposals: one row per proposal with `account_key` (the targets file's name for the account, never an fdc label), `cash_date`, `cash`, `placed` (the whole dollars the lines place: cash = placed + waits), `waits`, `status` `open|replaced|spent` (`closed_at`, `closed_cash` say when and with how much cash left), `notes` and `sources` JSON lists, `checked_at`; its lines `symbol`, whole `dollars` (> 0), `target_gap`, `band`, `tilt`, comma-joined `reasons`, JSON `sources`). The raw tables are a RECORD kept like `check_findings`, not derived: a run only adds a proposal or closes one (`replaced` by bigger cash, `spent` when placed), an open proposal's lines are never rewritten, and one account has at most one open proposal (partial unique index). The views apply holds: an open hold of check `split` on field `proposal:<id>` makes an `open` proposal `held` (with `hold_ids`) and blanks its lines' `dollars` (`held` = 1); the raw tables are never changed by a hold. Written only by the `engine` step's `split.run` (after the scores and their re-check, under its gate; proposals, never an order): the first proposal needs `min_new` of cash; an open one is replaced by a new one for all the cash once the cash is `min_new` above its cash, and closed `spent` once it is $1 below (placed in full or in part) or a `buy` of a holding is dated after its cash_date and on or before the newest cash row's date (a new proposal for all the cash then opens at `min_new`); after a spent one the next needs `min_new` above the lower of its `closed_cash` and the lowest balance since its closing day, so a leftover joins the next deposit; the same cash writes nothing. Lines' `sources`: the targets entry (`feed`, the file's name only, `last_revised`, `<account it is filed under>/<symbol>`), each score row that decided the band (`derived`, `valuation_scores <metric>`), the tilt (`config`, `[allocation] tilt.<band>`); the proposal's: the cash row (`derived`, `cash_balances`) and the targets file. `notes`: the plan's, `targets: <problem>` per targets-file problem, and the household's ("1 account older than 7 days left out", "1 account's cash row older than 7 days not counted": counts, never a label). Writes `Store.write_proposal` / `close_proposal` check nothing beyond the schema, except that each raises ValueError (nothing written) when the proposal it closes is not open, and `write_proposal(replaces=id)` also when that proposal is another account's; reads `split_positions`, `split_cash`, `split_cash_low_since`, `split_buys_between`, `split_scores`, `split_asset_types`, `open_proposal`, `open_proposal_keys`, `last_spent_proposal`, `check_split_rows`, `check_split_cash`
-- `allocation_proposals` week columns (migration 0023; NULL on older proposals): `account_type` (the configured account's `accounts.account_type`), `score` 0-10, `verdict` `go|half|hold`, `fraction` 1 / 0.5 / 0 (the lines place at most cash x fraction; the rest waits), `parts` JSON [{sign `up|down|neutral`, code `base|cheap|premium|drop_no_cause|not_known|nothing_short|forced_waited|forced_cheap`, symbol, text}], `weeks_waited`, `forced` `waited|under_and_cheap|NULL`, `waiting_since`. Notes gain `waits_this_week` (a `hold` week's entries). Proposal sources gain the three settings and each counted drop (`derived`, `price_moves`, symbol, date)
-- `holding_bands` (view over `holding_bands_raw`, derived, rebuilt by `split.publish`): symbol (every symbol held in a configured `[allocation.accounts]` account, money market left out), date (newest score date; NULL with no score row: `usual`, `no_scores`), band (NULL while an open hold covers a deciding score row, i.e. one the `valuation_scores` view shows `held` among `deciding`), reasons (comma-joined `holding_band` codes), sources (the deciding score rows), checked_at, hold_ids
-- `allocation_targets` (view over `allocation_targets_raw`, derived, rebuilt by `split.publish`): one row per symbol per configured account with positions or a cash row: account_key, account_type, symbol, rule (`hold` when any entry of the name in the account is; else as read, `unknown` possible), kind, target (percent, or a ratio), held_value, gap (dollars to target either way, >= 0; 0 when `on`), side `short|over|on` (half a cent), top (dollars to the band top, negative past it), date (newest positions date), sources (targets entry, `positions_latest`, `cash_balances`, a ratio entry's look-through files), note (`no_look_through`: gap, side and top NULL)
-- `sync_status` / `sync_runs` (each run's `origin`: `scheduled`, `manual`, `console`; `unknown` before migration 0008), `ingested_files`, `securities` (`benchmark` = a yardstick the config names, collected like any symbol, never counted as a holding, left out of the export unless held or listed; `sic` = SEC's industry code, `last_earnings_fetch` = the New York day the earnings step last asked, `sector` / `sector_source` = a stock's or foreign filer's sector and where it came from), `accounts` (with `external_key`, `origin`, `kind_confirmed`, `credit_limit`, `rate_pct`, `flows` for a connected account), `connections`
-
-More examples: `docs/QUERIES.md`.
+Every definition behind `history_stats`, `market_today` and the rest is in [docs/market-history.md](docs/market-history.md).
+Migration 0048 and Claude OS's reader cite this heading by name, so keep it.
 
 ## Commands
 
 ```
 .venv\Scripts\python -m pytest            # all tests, no network
+fdc --help                                # every command
 fdc sync --dry-run                        # list steps
 fdc sync --only prices                    # one step
 fdc query "select * from sync_status"
 fdc console --once                        # the screen's content, printed once
-scripts\open_console.ps1                   # the live screen in its own window
+scripts\open_console.ps1                  # the live screen in its own window
 fdc check --summary                       # every open finding of the checker, holds first (runs nothing)
+fdc filing AMZN                           # list a company's SEC filings and download its newest missing ones (docs/filings.md)
 scripts\schedule_check.ps1                # registers the daily 07:00 `fdc check` task (backstop; owner's OK first)
 ```
+
+In a worktree under `.worktrees/` (Git Bash): `PYTHONPATH=src ../../.venv/Scripts/python.exe -m pytest -q`.

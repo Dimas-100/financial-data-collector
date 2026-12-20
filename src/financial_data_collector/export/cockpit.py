@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ..derive.adjust import adjusted_closes
+from ..derive.adjust import adjusted_closes, traded_closes
 from ..store import Store
 
 FILES = ("prices.json", "dividends.json", "fundamentals.json")
@@ -42,8 +42,10 @@ def build_prices(store: Store, universe: list[str], now: datetime) -> dict:
     by, sources, misses = {}, {}, []
     for sym in sorted(universe):
         # adjusted locally from close/dividend/split so every bar shares one basis
-        # (the stored adj_close column is spliced across incremental fetches)
-        rows = [(d, c) for d, c in adjusted_closes(store.prices_series(sym)) if d >= start]
+        # (the stored adj_close column is spliced across incremental fetches), each bar first put back on its
+        # traded basis (a yfinance bar fetched after a split carries it already)
+        bars = traded_closes(store.prices_series(sym), store.splits_of(sym))
+        rows = [(d, c) for d, c in adjusted_closes(bars) if d >= start]
         if not rows:
             misses.append(sym)
             continue
@@ -64,7 +66,9 @@ def build_dividends(store: Store, universe: list[str], now: datetime) -> dict:
     for sym in sorted(universe):
         out: list[dict] = []
         later = 1.0  # product of split factors strictly after the row being visited
-        for d, dividend, factor in reversed(store.price_events(sym)):
+        # each dividend as paid (traded basis: yfinance states one fetched after a split in post-split shares)
+        events = [(b[0], b[2], b[3]) for b in traded_closes(store.prices_series(sym), store.splits_of(sym))]
+        for d, dividend, factor in reversed(events):
             if dividend and dividend > 0:
                 out.append({"d": d, "amt": round(dividend / later, 6)})
             if factor and factor > 0 and factor != 1:

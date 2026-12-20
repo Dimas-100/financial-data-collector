@@ -9,16 +9,22 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
+from datetime import date
 from pathlib import Path
 
-from ..models import Cap, Sleeve, TargetEntry, Targets
+from ..models import Cap, Sleeve, SpeculationCap, TargetEntry, Targets
 from ..sectors import YAHOO_SECTORS
 from ..symbols import canonical, exposure_alias
 
 TARGET_BAND = 0.25                          # the band when an entry gives none: target x (1 - 0.25) .. x (1 + 0.25)
 RULES = ("trades", "contributions", "hold")
 KINDS = ("pct_of_account", "pct_of_brokerage", "direct_passive_ratio")
-_NOT_ACCOUNTS = ("sleeves", "caps", "planned")
+GATE_FIELDS = ("tier", "conviction", "audited", "reviewed")     # an entry with any of these is "gated"
+TIERS = ("core", "starter")
+CONVICTIONS = ("high", "medium", "low")
+_NOT_ACCOUNTS = ("sleeves", "caps", "planned", "roster")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 PLANNED = "planned"                         # the account name the planned entries carry; never a fundable account
 FUND_SECTORS_FILE = "fund_category_weights.json"
 
@@ -43,6 +49,36 @@ def _rule(v: object, where: str, problems: list[str]) -> tuple[str, str | None]:
     return "unknown", str(v)
 
 
+def _choice(v: object, allowed: tuple[str, ...]) -> str | None:
+    return v if isinstance(v, str) and v in allowed else None
+
+
+def _day(v: object) -> str | None:
+    """A `YYYY-MM-DD` calendar date exactly spelled, else None."""
+    if not isinstance(v, str) or not _DATE.fullmatch(v):
+        return None
+    try:
+        date.fromisoformat(v)
+    except ValueError:
+        return None
+    return v
+
+
+def _gate(raw: dict, where: str, problems: list[str]) -> dict:
+    """The gate fields of a gated entry, each kept only when exactly spelled; what did not read is said by field
+    name and never echoed. A missing `audited` is the gate itself, not a problem; a missing `reviewed` is."""
+    got = {"tier": _choice(raw.get("tier"), TIERS), "conviction": _choice(raw.get("conviction"), CONVICTIONS),
+           "audited": _day(raw.get("audited")), "reviewed": _day(raw.get("reviewed"))}
+    what = {"tier": f"one of {', '.join(TIERS)}", "conviction": f"one of {', '.join(CONVICTIONS)}",
+            "audited": "a YYYY-MM-DD date", "reviewed": "a YYYY-MM-DD date"}
+    for field in GATE_FIELDS:
+        if got[field] is None and field in raw:
+            problems.append(f"{where}: {field} is not {what[field]}")
+    if "reviewed" not in raw:
+        problems.append(f"{where}: reviewed is missing")
+    return got
+
+
 def _entry(account: str, raw: object, problems: list[str]) -> TargetEntry | None:
     if not isinstance(raw, dict):
         problems.append(f"{account}: an entry is not an object")
@@ -63,13 +99,16 @@ def _entry(account: str, raw: object, problems: list[str]) -> TargetEntry | None
         return None
     low = _num(raw.get("min"))
     high = _num(raw.get("max"))
+    gated = any(k in raw for k in GATE_FIELDS)
     low = round(target * (1 - TARGET_BAND), 6) if low is None else low
-    high = round(target * (1 + TARGET_BAND), 6) if high is None else high
+    if high is None:                                  # a gated entry has no build without a stated maximum
+        high = target if gated else round(target * (1 + TARGET_BAND), 6)
     if low > high:
         problems.append(f"{where}: inverted band (min above max)")
         return None
     rule, raw_rule = _rule(raw.get("rebalance"), where, problems)
-    return TargetEntry(account, symbol, kind, target, low, high, rule, raw_rule)
+    gate = _gate(raw, where, problems) if gated else {}
+    return TargetEntry(account, symbol, kind, target, low, high, rule, raw_rule, gated=gated, **gate)
 
 
 def _sleeve(raw: object, problems: list[str]) -> Sleeve | None:
@@ -98,6 +137,61 @@ def _cap(raw: object, problems: list[str]) -> Cap | None:
         problems.append(f"caps/{symbol}: no finite max")
         return None
     return Cap(symbol, high)
+
+
+SPECULATION_BASES = ("household", "brokerage")
+
+
+def _speculation(doc: dict, accounts: set[str], problems: list[str]) -> SpeculationCap | None:
+    """The `speculation` object: one cap over a group, the owner's small bets (investing decisions.md 2026-11-22 and
+    2026-12-12). None when the file has none, or when it is not an object with a finite cap, a list of names, an `of`
+    of "household" or "brokerage" (missing: "household", an older file) and an `also_counted` that, when present, is
+    a list (each said in `problems`). A name that is also a brokerage entry is said and left out: the stock table
+    wins, so it is never capped twice. An `also_counted` entry is the other way round: it must be a brokerage entry
+    (counted toward the cap, capped by its own target), and one that is not, or is not a ticker, is said and left
+    out."""
+    raw = doc.get("speculation")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        problems.append("speculation: not an object")
+        return None
+    high = _num(raw.get("cap"))
+    if high is None:
+        problems.append("speculation: no finite cap")
+        return None
+    of = raw.get("of", "household")
+    if not isinstance(of, str) or of not in SPECULATION_BASES:
+        problems.append('speculation: of is not "household" or "brokerage"')
+        return None
+    names = raw.get("names")
+    if not isinstance(names, list):
+        problems.append("speculation: names is not a list")
+        return None
+    also = raw.get("also_counted", [])
+    if not isinstance(also, list):
+        problems.append("speculation: also_counted is not a list")
+        return None
+    symbols: list[str] = []
+    for row in names:
+        ticker = row.get("ticker") if isinstance(row, dict) else None
+        symbol = canonical(ticker) if isinstance(ticker, str) else None
+        if not symbol:
+            problems.append("speculation: an entry has no ticker")
+        elif symbol in accounts:
+            problems.append(f"speculation/{symbol}: also a brokerage entry")
+        elif symbol not in symbols:
+            symbols.append(symbol)
+    counted: list[str] = []
+    for ticker in also:
+        symbol = canonical(ticker) if isinstance(ticker, str) else None
+        if not symbol:
+            problems.append("speculation: an also_counted entry is not a ticker")
+        elif symbol not in accounts:
+            problems.append(f"speculation/{symbol}: counted but not a brokerage entry")
+        elif symbol not in counted:
+            counted.append(symbol)
+    return SpeculationCap(high, tuple(symbols), of, tuple(counted))
 
 
 def _list(doc: dict, key: str) -> list:
@@ -136,8 +230,9 @@ def read_targets(path: Path | None) -> Targets | None:
     caps = [c for c in (_cap(r, problems) for r in _list(doc, "caps")) if c is not None]
     revised = doc.get("last_revised")
     planned = _planned(doc, problems)        # before `problems` is frozen below: it appends to it
+    speculation = _speculation(doc, {e.symbol for e in entries if e.account == "brokerage"}, problems)
     return Targets(tuple(entries), tuple(sleeves), tuple(caps), revised if isinstance(revised, str) else None,
-                   path.name, tuple(problems), tuple(planned))
+                   path.name, tuple(problems), tuple(planned), speculation)
 
 
 def _planned(doc: dict, problems: list[str]) -> list[TargetEntry]:

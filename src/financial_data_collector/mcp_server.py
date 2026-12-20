@@ -31,7 +31,9 @@ def tool_schema(db_path: Path) -> dict:
                 views.append(entry)
         return {"database": str(db_path), "tables": tables, "views": views,
                 "hint": "Start from positions_latest, portfolio_daily, holdings_history, prices, "
-                        "financials_annual, financials_quarterly. Dates are ISO text."}
+                        "financials_annual, financials_quarterly. Dates are ISO text. Raw rows of prices keep "
+                        "yfinance closes on their fetch-time basis (split-adjusted as of fetched_at; source "
+                        "'tiingo' is as traded); the derived tables and views are on the traded basis."}
     finally:
         store.close()
 

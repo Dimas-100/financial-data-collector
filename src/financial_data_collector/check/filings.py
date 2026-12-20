@@ -9,6 +9,11 @@ day a 10-Q, 10-K or 20-F (or an amendment) was filed until facts carrying its ac
 Only filings that carry XBRL count (`isXBRL`), only those filed in the last `WINDOW_DAYS` days, and only those
 filed more than `GRACE_DAYS` ago (SEC needs a little time to publish the facts). Accession numbers are compared
 as SEC writes them, with dashes; `sec_facts.accn` is stored the same way.
+
+A company read from its own reports (`report_facts`, the reports step) is caught up with a filing whose period
+(`reportDate`) its own reports already give the statements of: TSMC's 20-F repeats the audited year its February
+6-K gave, and companyfacts may never take in a 20-F of a newer IFRS taxonomy, so waiting for its accession would
+hold the company for good with nothing missing.
 """
 from __future__ import annotations
 
@@ -32,18 +37,23 @@ NEW_YORK = ZoneInfo("America/New_York")
 
 
 def missing(recent: dict, have_accns: set[str], today: date, grace_days: int = GRACE_DAYS, *,
-            window_days: int = WINDOW_DAYS, xbrl_only: bool = True) -> list[tuple[str, str, str]]:
+            window_days: int = WINDOW_DAYS, xbrl_only: bool = True,
+            reported: set[str] | frozenset[str] = frozenset()) -> list[tuple[str, str, str]]:
     """The 10-Q / 10-K / 20-F filings (and amendments) in SEC's `filings.recent` block that the warehouse has no
     facts for, as (form, accession, filed), in the order SEC lists them (newest first). `recent` holds parallel
     arrays. A filing counts when it was filed more than `grace_days` and at most `window_days` days before
-    `today`, and (with `xbrl_only`) carries XBRL."""
+    `today`, and (with `xbrl_only`) carries XBRL. A filing whose period end (`reportDate`) is in `reported`, the
+    period ends the company's own reports give statements for, is not missing either."""
     forms, accns, filed_on = recent.get("form") or [], recent.get("accessionNumber") or [], recent.get("filingDate") or []
     xbrl = recent.get("isXBRL") or []
+    periods = recent.get("reportDate") or []
     out: list[tuple[str, str, str]] = []
     for i, (form, accn, filed) in enumerate(zip(forms, accns, filed_on)):
         if form not in FORMS or not isinstance(accn, str) or not ACCESSION.fullmatch(accn) or accn in have_accns:
             continue
         if xbrl_only and not (i < len(xbrl) and xbrl[i] == 1):
+            continue
+        if i < len(periods) and periods[i] in reported:
             continue
         try:
             age = (today - date.fromisoformat(filed)).days
@@ -85,7 +95,8 @@ def filings_caught_up(ctx: CheckContext) -> list[Finding]:
         found: list[Finding] = []
         try:
             data = json.loads(ctx.fetch(SUBMISSIONS_URL.format(cik=cik), _headers(user_agent)))
-            lacking = missing((data.get("filings") or {}).get("recent") or {}, ctx.store.check_sec_accessions(cik), today)
+            lacking = missing((data.get("filings") or {}).get("recent") or {}, ctx.store.check_sec_accessions(cik), today,
+                              reported=ctx.store.check_report_periods(cik))
             days: set[str] = set()
             for form, accn, filed in lacking:
                 if filed in days:        # a finding is keyed by its day: the newest-listed filing of that day speaks for it

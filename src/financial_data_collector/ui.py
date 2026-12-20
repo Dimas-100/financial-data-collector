@@ -20,7 +20,7 @@ from rich.text import Text
 console = Console(width=None if sys.stdout.isatty() else 200, highlight=False)
 err_console = Console(stderr=True, highlight=False)
 
-STATUS_STYLES = {"ok": "green", "skipped": "yellow", "error": "red", "dry-run": "cyan", "never": "dim"}
+STATUS_STYLES = {"ok": "green", "warning": "dark_orange", "skipped": "yellow", "error": "red", "dry-run": "cyan", "never": "dim"}
 
 
 def is_number(v) -> bool:

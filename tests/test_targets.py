@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from financial_data_collector.derive import targets as T
-from financial_data_collector.models import Cap, Sleeve, TargetEntry, Targets
+from financial_data_collector.models import Cap, Sleeve, SpeculationCap, TargetEntry, Targets
 from financial_data_collector.symbols import canonical, exposure_alias
 
 FIX = Path(__file__).parent / "fixtures" / "investing"
@@ -257,3 +257,136 @@ def test_a_planned_entry_that_cannot_be_read_is_reported_not_dropped_in_silence(
     t = T.read_targets(_write(tmp_path, {"planned": [{"ticker": "CB", "type": "pct_of_nothing", "target": 5.0}]}))
     assert t.planned == ()
     assert any("pct_of_nothing" in p for p in t.problems)
+
+
+GATED = {"ticker": "AAPL", "type": "pct_of_brokerage", "target": 6.0, "max": 9.0, "rebalance": "contributions",
+         "tier": "core", "conviction": "medium", "audited": "2026-09-18", "reviewed": "2026-09-18"}
+
+
+def test_gate_fields_are_read(tmp_path):
+    t = T.read_targets(_write(tmp_path, {"brokerage": [GATED]}))
+    e = _entry(t, "brokerage", "AAPL")
+    assert (e.gated, e.tier, e.conviction, e.audited, e.reviewed, e.high) == \
+           (True, "core", "medium", "2026-09-18", "2026-09-18", 9.0)
+    assert t.problems == ()
+
+
+def test_an_entry_without_gate_fields_is_not_gated_and_keeps_the_default_band(tmp_path):
+    e = _entry(T.read_targets(_write(tmp_path, {"roth": [{"ticker": "VOO", "target": 60.0}]})), "roth", "VOO")
+    assert e.gated is False and (e.tier, e.conviction, e.audited, e.reviewed) == (None, None, None, None)
+    assert e.high == 75.0
+
+
+def test_a_gated_entry_without_max_has_its_target_as_maximum(tmp_path):
+    doc = {"brokerage": [{k: v for k, v in GATED.items() if k != "max"}]}
+    assert _entry(T.read_targets(_write(tmp_path, doc)), "brokerage", "AAPL").high == 6.0
+
+
+@pytest.mark.parametrize("field, value", [("conviction", "Medium"), ("conviction", 2), ("tier", "anchor"),
+                                          ("audited", "09/18/2026"), ("reviewed", "2026-13-01")])
+def test_a_misspelled_gate_value_is_dropped_and_said(tmp_path, field, value):
+    t = T.read_targets(_write(tmp_path, {"brokerage": [dict(GATED, **{field: value})]}))
+    e = _entry(t, "brokerage", "AAPL")
+    assert e.gated and getattr(e, field) is None
+    assert any(field in p for p in t.problems) and not any(str(value) in p for p in t.problems)
+
+
+def test_one_gate_field_makes_an_entry_gated_and_a_missing_audit_is_not_a_problem(tmp_path):
+    t = T.read_targets(_write(tmp_path, {"brokerage": [{"ticker": "AAPL", "target": 6.0, "conviction": "high",
+                                                        "reviewed": "2026-09-18"}]}))
+    e = _entry(t, "brokerage", "AAPL")
+    assert e.gated and e.audited is None and t.problems == ()
+
+
+def test_the_roster_object_is_not_an_account(tmp_path):
+    t = T.read_targets(_write(tmp_path, {"brokerage": [GATED], "roster": {"limit": 16, "starters_max": 6},
+                                         "planned": []}))
+    assert {e.account for e in t.entries} == {"brokerage"} and t.problems == ()
+
+
+# --- the speculation section (investing decisions.md 2026-11-22): one cap over a group, never an account
+def _spec(names, cap=4.0):
+    return {"brokerage": [{"ticker": "MSFT", "type": "pct_of_brokerage", "target": 8.0}],
+            "speculation": {"cap": cap, "of": "household", "rationale": "Rule 9.",
+                            "names": [{"ticker": n, "conviction": None, "audited": None, "reviewed": None}
+                                      if isinstance(n, str) else n for n in names]}}
+
+
+def test_reads_the_speculation_block(tmp_path):
+    t = T.read_targets(_write(tmp_path, _spec(["DIS", "PFE", "INTC"])))
+    assert t.problems == ()
+    assert t.speculation == SpeculationCap(4.0, ("DIS", "PFE", "INTC"))
+    assert {e.symbol for e in t.entries} == {"MSFT"}                          # no entry, no account `speculation`
+
+
+def test_a_file_without_the_block_has_no_speculation(tmp_path):
+    assert T.read_targets(_write(tmp_path, {"brokerage": []})).speculation is None
+
+
+def test_speculation_block_malformed(tmp_path):
+    no_cap = _spec(["DIS"])
+    del no_cap["speculation"]["cap"]
+    t = T.read_targets(_write(tmp_path, no_cap))
+    assert t.speculation is None and "speculation: no finite cap" in t.problems
+    flat = _spec([])
+    flat["speculation"]["names"] = "DIS"
+    t = T.read_targets(_write(tmp_path, flat))
+    assert t.speculation is None and "speculation: names is not a list" in t.problems
+    t = T.read_targets(_write(tmp_path, _spec(["DIS", {"conviction": "low"}])))
+    assert t.speculation == SpeculationCap(4.0, ("DIS",)) and "speculation: an entry has no ticker" in t.problems
+
+
+def test_speculation_name_also_in_brokerage(tmp_path):
+    t = T.read_targets(_write(tmp_path, _spec(["MSFT", "DIS"])))
+    assert t.speculation == SpeculationCap(4.0, ("DIS",))
+    assert "speculation/MSFT: also a brokerage entry" in t.problems
+    assert {e.symbol for e in t.entries} == {"MSFT"}
+
+
+# --- small bets (investing decisions.md 2026-12-12): the cap is a percent of `of`, and `also_counted` brokerage
+# entries count toward it without being capped twice as speculations
+def _small_bets(of="brokerage", counted=("MSFT",), names=("DIS", "INTC"), cap=8.0):
+    doc = _spec(list(names), cap)
+    doc["brokerage"].append({"ticker": "PFE", "type": "pct_of_brokerage", "target": 2.0})
+    if of is None:
+        del doc["speculation"]["of"]
+    else:
+        doc["speculation"]["of"] = of
+    if counted is not None:
+        doc["speculation"]["also_counted"] = list(counted)
+    return doc
+
+
+def test_small_bets_of_the_brokerage_with_a_counted_entry(tmp_path):
+    t = T.read_targets(_write(tmp_path, _small_bets(counted=["pfe"])))
+    assert t.problems == ()
+    assert t.speculation == SpeculationCap(8.0, ("DIS", "INTC"), "brokerage", ("PFE",))
+    assert {e.symbol for e in t.entries} == {"MSFT", "PFE"}                  # PFE stays a brokerage entry
+
+
+def test_an_older_file_without_of_is_the_household(tmp_path):
+    t = T.read_targets(_write(tmp_path, _small_bets(of=None, counted=None, cap=4.0)))
+    assert t.problems == ()
+    assert t.speculation == SpeculationCap(4.0, ("DIS", "INTC"))
+    assert t.speculation.of == "household" and t.speculation.counted == ()
+
+
+def test_a_bad_of_fails_closed(tmp_path):
+    for bad in ("roth", "", 8, ["brokerage"]):
+        t = T.read_targets(_write(tmp_path, _small_bets(of=bad)))
+        assert t.speculation is None
+        assert 'speculation: of is not "household" or "brokerage"' in t.problems
+
+
+def test_a_counted_name_must_be_a_brokerage_entry(tmp_path):
+    t = T.read_targets(_write(tmp_path, _small_bets(counted=["PFE", "NVDA", 7, "MSFT", "PFE"])))
+    assert t.speculation == SpeculationCap(8.0, ("DIS", "INTC"), "brokerage", ("PFE", "MSFT"))
+    assert "speculation/NVDA: counted but not a brokerage entry" in t.problems
+    assert "speculation: an also_counted entry is not a ticker" in t.problems
+
+
+def test_also_counted_not_a_list_fails_closed(tmp_path):
+    doc = _small_bets()
+    doc["speculation"]["also_counted"] = "PFE"
+    t = T.read_targets(_write(tmp_path, doc))
+    assert t.speculation is None and "speculation: also_counted is not a list" in t.problems

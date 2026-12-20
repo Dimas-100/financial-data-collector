@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from financial_data_collector import universe as U
@@ -44,6 +45,26 @@ def test_build_universe_includes_investing(tmp_path: Path, fixtures: Path):
     assert U.build_universe(s, tmp_path / "none.txt", investing_dir=fixtures / "investing") == ["AAPL", "BRK.B", "GEV", "KO", "VTI"]
     assert s.query("SELECT COUNT(*) FROM securities")[0][0] == 5
     s.close()
+
+
+GOOD = {"date": "2026-01-15", "ticker": "AAPL", "band": "cheap", "close": 100.0, "call": "pass",
+        "reason": "MY OWN WORDS", "moat": 2, "predictability": 3, "seen_summary": False}
+
+
+def test_read_investing_tickers_includes_journal_tickers(tmp_path: Path):
+    (tmp_path / "journal").mkdir()
+    (tmp_path / "journal" / "picks.jsonl").write_text(json.dumps(GOOD) + "\n{not json\n", encoding="utf-8")
+    assert U.read_investing_tickers(tmp_path) == ["AAPL"]
+
+
+def test_journal_tickers_are_read_from_any_object_line_and_a_bad_file_is_no_crash(tmp_path: Path):
+    (tmp_path / "journal").mkdir()
+    lines = [{"ticker": "ko"}, {"ticker": 7}, ["AAPL"], {"ticker": "   "}, {"ticker": "MY OWN WORDS"},
+             dict(GOOD, ticker="brk/b", seen_summary=True)]          # a passed or bad call still keeps its prices
+    (tmp_path / "journal" / "picks.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n", encoding="utf-8")
+    assert U.read_investing_tickers(tmp_path) == ["BRK.B", "KO"]
+    (tmp_path / "journal" / "picks.jsonl").write_bytes(b'{"ticker": "\xff"}\n')
+    assert U.read_investing_tickers(tmp_path) == []
 
 
 def test_read_investing_tickers_includes_scan_promoted_names(fixtures: Path):
@@ -168,3 +189,21 @@ def test_a_provider_failure_is_not_a_miss(tmp_path: Path):
     row = {r["symbol"]: r for r in store.securities()}["PRIVCO"]
     assert row["miss_runs"] == 0 and row["parked_reason"] is None
     store.close()
+
+
+def test_notebook_names_are_tracked(tmp_path: Path):
+    inv = tmp_path / "inv"
+    (inv / "research" / "notebook").mkdir(parents=True)
+    (inv / "research" / "notebook" / "ADBE.json").write_text("{}")
+    (inv / "research" / "notebook" / "BRK.B.json").write_text("not json")
+    assert {"ADBE", "BRK.B"} <= set(U.read_investing_tickers(inv))
+
+
+def test_notebook_files_that_are_no_ticker_are_ignored(tmp_path: Path):
+    folder = tmp_path / "research" / "notebook"
+    folder.mkdir(parents=True)
+    for name in ("ADBE.json", "adbe.json", "ADBE.data.json", "README.md", "_index.json", "BRK-B.json"):
+        (folder / name).write_text("{}")
+    (folder / "SUB.json").mkdir()                                    # a folder with a ticker's name is no file
+    assert U.read_investing_tickers(tmp_path) == ["ADBE", "BRK.B"]
+    assert U.read_investing_tickers(tmp_path / "other") == []        # no notebook folder: nothing, no crash

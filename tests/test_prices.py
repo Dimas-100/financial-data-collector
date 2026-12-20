@@ -161,7 +161,8 @@ def test_collect_prices_marks_a_daytime_bar_not_final(cfg):
                      yf=lambda s, d: [PriceBar("2026-10-29", 9.0, 9.0), PriceBar("2026-10-30", 10.0, 10.0)], sleep=lambda s: None)
     rows = {r["date"]: r["final"] for r in store.query("SELECT date, final FROM prices")}
     assert rows == {"2026-10-29": 1, "2026-10-30": 0}
-    assert store.prices_series("AAPL", final_only=True) == [("2026-10-29", 9.0, 0.0, 1.0)]
+    assert store.prices_series("AAPL", final_only=True) == [("2026-10-29", 9.0, 0.0, 1.0, "yfinance",
+                                                             "2026-10-30T19:37:00Z")]
     assert len(store.prices_series("AAPL")) == 2
     store.close()
 
@@ -183,3 +184,244 @@ def test_migration_backfills_final_except_newest_date(tmp_path: Path):
     got = conn.execute("SELECT symbol, date, final FROM prices ORDER BY 1, 2").fetchall()
     assert got == [("KO", "2026-10-29", 1), ("KO", "2026-10-30", 0), ("PEP", "2026-10-29", 1)]
     conn.close()
+
+
+# ---- the last completed session and Alpaca's closes (the audit of 2026-12-02: Tiingo answered the 17:00 run with
+# the day before, and its free limit stopped it after 50 symbols, so half the book sat on an older close while
+# Alpaca's bars already held the day's final ones)
+
+NY = ZoneInfo("America/New_York")
+
+
+def test_last_session_waits_for_the_close_and_skips_holidays():
+    at = lambda y, m, d, h, mi=0: datetime(y, m, d, h, mi, tzinfo=NY)
+    assert P.last_session(at(2026, 12, 2, 17, 0)) == date(2026, 12, 2)
+    assert P.last_session(at(2026, 12, 2, 9, 0)) == date(2026, 12, 1)       # before its close: the day before
+    assert P.last_session(at(2026, 11, 26, 18, 0)) == date(2026, 11, 25)    # Thanksgiving
+    assert P.last_session(at(2026, 11, 30, 10, 0)) == date(2026, 11, 27)    # Monday morning: Friday
+
+
+def _alpaca(bars_by_symbol, seen=None):
+    def fetch(url, headers):
+        if "data.alpaca.markets" not in url:
+            raise HttpError(404, url)
+        if seen is not None:
+            seen.append(url)
+        assert headers["APCA-API-KEY-ID"] == "kid"
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(url).query)
+        assert q["adjustment"] == ["raw"]                 # prices holds closes as traded
+        syms = q["symbols"][0].split(",")
+        return json.dumps({"bars": {s: [{"t": f"{d}T05:00:00Z", "o": c, "h": c, "l": c, "c": c, "v": 10}
+                                        for d, c in bars_by_symbol.get(s, [])] for s in syms}}).encode()
+    return fetch
+
+
+def test_alpaca_fills_the_session_tiingo_had_not_published(cfg):
+    store = Store.open(cfg.db_path)
+    for s, kind in (("GOOGL", "stock"), ("FXAIX", "mutual_fund")):
+        store.upsert_security(s, first_seen="2026-01-01", asset_type=kind)
+        store.write_prices(s, [PriceBar("2026-11-30", 100.0, 100.0)], "tiingo")
+    tiingo_old = [{"date": "2026-12-01T00:00:00.000Z", "close": 101.0, "adjClose": 101.0}]
+
+    def fetch(url, headers):
+        if "tiingo" in url:
+            return json.dumps(tiingo_old).encode()
+        return _alpaca({"GOOGL": [("2026-12-01", 101.0), ("2026-12-02", 99.0)]})(url, headers)
+
+    now = datetime(2026, 12, 2, 22, 0, tzinfo=timezone.utc)          # 17:00 New York
+    results = P.collect_prices(store, ["FXAIX", "GOOGL"], cfg, fetch=fetch, today=now.date(), now=now,
+                               yf=lambda s, d: [], sleep=lambda s: None, alpaca=("kid", "sec"))
+    by = {r.symbol: r for r in results}
+    row = store.query("SELECT close, adj_close, dividend, split_factor, source, final FROM prices "
+                      "WHERE symbol='GOOGL' AND date='2026-12-02'")
+    assert [tuple(r) for r in row] == [(99.0, 99.0, 0.0, 1.0, "alpaca", 1)]
+    assert by["GOOGL"].filled == ["2026-12-02"] and "alpaca: 2026-12-02" in by["GOOGL"].message
+    # Tiingo's own 12-01 row stays Tiingo's: Alpaca only fills what is missing
+    assert [tuple(r) for r in store.query("SELECT source FROM prices WHERE symbol='GOOGL' AND date='2026-12-01'")] == [("tiingo",)]
+    # a mutual fund has no exchange bars: it is never asked of Alpaca and waits for its NAV
+    assert by["FXAIX"].filled == [] and by["FXAIX"].stale
+    store.close()
+
+
+def _fund(store, last="2026-11-30"):
+    store.upsert_security("FXAIX", first_seen="2026-01-01", asset_type="mutual_fund")
+    store.write_prices("FXAIX", [PriceBar(last, 255.59, 255.59)], "tiingo")
+
+
+def test_yahoo_fills_a_fund_s_nav_when_tiingo_has_not_published_it(cfg):
+    """Live 2026-12-02: at 19:00, 20:30 and 21:13 Tiingo answered for FXAIX with the day before, so Yahoo, which
+    had the day's NAV by then, was never asked and the index fund sat a session behind all evening."""
+    store = Store.open(cfg.db_path)
+    _fund(store)
+    asked: list[tuple[str, str]] = []
+
+    def fetch(url, headers):
+        assert "tiingo" in url                                       # a fund is never asked of Alpaca
+        return json.dumps([{"date": "2026-12-01T00:00:00.000Z", "close": 257.68, "adjClose": 257.68}]).encode()
+
+    def yf(symbol, start):
+        asked.append((symbol, start))
+        return [PriceBar("2026-12-01", 999.0, 999.0), PriceBar("2026-12-02", 257.61, 257.61),
+                PriceBar("2026-12-03", 1.0, 1.0)]                    # only the missing sessions are taken
+
+    now = datetime(2026, 12, 3, 1, 30, tzinfo=timezone.utc)          # 20:30 New York on the 2nd
+    results = P.collect_prices(store, ["FXAIX"], cfg, fetch=fetch, today=date(2026, 12, 2), now=now, yf=yf,
+                               sleep=lambda s: None, alpaca=("kid", "sec"))
+    assert asked == [("FXAIX", "2026-12-02")]                        # from the day after Tiingo's newest close
+    assert [tuple(r) for r in store.query("SELECT date, close, source, final FROM prices WHERE symbol='FXAIX' "
+                                          "ORDER BY date")] == [
+        ("2026-11-30", 255.59, "tiingo", 1), ("2026-12-01", 257.68, "tiingo", 1), ("2026-12-02", 257.61, "yfinance", 1)]
+    r = results[0]
+    assert r.nav_filled == ["2026-12-02"] and not r.stale and "yfinance: 2026-12-02" in r.message
+    msg, status = P.summarize(results)
+    assert status == "ok" and "Yahoo filled a fund's NAV for 1: FXAIX" in msg
+    store.close()
+
+
+def test_yahoo_is_not_asked_twice_and_a_fund_with_no_nav_yet_waits(cfg):
+    store = Store.open(cfg.db_path)
+    _fund(store, last="2026-12-01")
+    asked: list[str] = []
+
+    def fetch(url, headers):
+        return json.dumps([]).encode()                               # Tiingo has nothing new: Yahoo is the provider
+
+    def yf(symbol, start):
+        asked.append(start)
+        return []                                                    # no NAV for the 2nd yet
+
+    now = datetime(2026, 12, 2, 23, 30, tzinfo=timezone.utc)         # 18:30 New York
+    results = P.collect_prices(store, ["FXAIX"], cfg, fetch=fetch, today=date(2026, 12, 2), now=now, yf=yf,
+                               sleep=lambda s: None)
+    assert len(asked) == 1                                           # asked once, as the provider; not again to fill
+    assert results[0].stale and results[0].expected and results[0].nav_filled == []
+    assert P.summarize(results) == ("0 symbols updated; waiting on a fund's NAV: FXAIX", "ok")
+    store.close()
+
+
+def test_a_stock_or_a_long_dead_fund_is_never_asked_of_yahoo_to_fill(cfg):
+    store = Store.open(cfg.db_path)
+    store.upsert_security("GOOGL", first_seen="2026-01-01", asset_type="stock")
+    store.write_prices("GOOGL", [PriceBar("2026-12-01", 100.0, 100.0)], "tiingo")
+    store.upsert_security("OLDFX", first_seen="2026-01-01", asset_type="mutual_fund")
+    store.write_prices("OLDFX", [PriceBar("2026-10-01", 10.0, 10.0)], "tiingo")
+    asked: list[str] = []
+
+    def fetch(url, headers):
+        if "tiingo" in url:
+            return json.dumps([]).encode()
+        return _alpaca({})(url, headers)
+
+    def yf(symbol, start):
+        asked.append(symbol)
+        return []
+
+    now = datetime(2026, 12, 3, 1, 30, tzinfo=timezone.utc)
+    P.collect_prices(store, ["GOOGL", "OLDFX"], cfg, fetch=fetch, today=date(2026, 12, 2), now=now, yf=yf,
+                     sleep=lambda s: None, alpaca=("kid", "sec"))
+    assert asked == ["GOOGL", "OLDFX"]             # once each, as the provider after Tiingo's empty answer; no fill call
+    store.close()
+
+
+def test_a_failing_yahoo_fill_leaves_the_fund_stale_and_says_so(cfg):
+    store = Store.open(cfg.db_path)
+    _fund(store)
+
+    def fetch(url, headers):
+        return json.dumps([{"date": "2026-12-01T00:00:00.000Z", "close": 257.68, "adjClose": 257.68}]).encode()
+
+    def yf(symbol, start):
+        raise RuntimeError("Yahoo is down")
+
+    now = datetime(2026, 12, 3, 3, 0, tzinfo=timezone.utc)           # 22:00 New York: past the hour a NAV is due
+    results = P.collect_prices(store, ["FXAIX"], cfg, fetch=fetch, today=date(2026, 12, 2), now=now, yf=yf,
+                               sleep=lambda s: None)
+    assert results[0].stale and not results[0].expected and "yfinance: RuntimeError" in results[0].message
+    assert P.summarize(results)[1] == "warning"
+    store.close()
+
+
+def test_alpaca_is_not_asked_when_every_close_is_in(cfg):
+    store = Store.open(cfg.db_path)
+    store.upsert_security("MSFT", first_seen="2026-01-01", asset_type="stock")
+    seen: list[str] = []
+
+    def fetch(url, headers):
+        if "tiingo" in url:
+            return json.dumps([{"date": "2026-12-02T00:00:00.000Z", "close": 5.0, "adjClose": 5.0}]).encode()
+        return _alpaca({}, seen)(url, headers)
+
+    now = datetime(2026, 12, 2, 22, 0, tzinfo=timezone.utc)
+    P.collect_prices(store, ["MSFT"], cfg, fetch=fetch, today=now.date(), now=now, yf=lambda s, d: [],
+                     sleep=lambda s: None, alpaca=("kid", "sec"))
+    assert seen == []
+    store.close()
+
+
+def test_tiingo_stops_being_asked_after_its_limit(cfg):
+    store = Store.open(cfg.db_path)
+    syms = ["AAA", "BBB", "CCC"]
+    for s in syms:
+        store.upsert_security(s, first_seen="2026-01-01", asset_type="stock")
+    asked: list[str] = []
+
+    def fetch(url, headers):
+        asked.append(url)
+        raise HttpError(429, url)
+
+    now = datetime(2026, 12, 2, 22, 0, tzinfo=timezone.utc)
+    results = P.collect_prices(store, syms, cfg, fetch=fetch, today=now.date(), now=now,
+                               yf=lambda s, d: [PriceBar("2026-12-02", 1.0, 1.0)], sleep=lambda s: None)
+    assert len(asked) == 1                                           # one 429 is enough for the run
+    assert [r.source for r in results] == ["yfinance"] * 3
+    assert all(r.limited for r in results)
+    store.close()
+
+
+def _r(sym, **kw):
+    rows = kw.pop("rows", 1)
+    return P.PriceResult(sym, kw.pop("source", "tiingo" if rows else None), rows, kw.pop("message", ""), **kw)
+
+
+def test_summary_names_every_switch_and_what_is_still_missing():
+    msg, status = P.summarize([
+        _r("AAA"), _r("BBB", source="yfinance", limited=True),
+        _r("GOOGL", source="tiingo", filled=["2026-12-02"], rows=2),
+        _r("FXAIX", rows=0, message="no new bars", stale=True, expected=True),
+    ])
+    assert status == "ok"
+    assert msg == ("3 symbols updated; Tiingo's limit reached: 1 from yfinance; "
+                   "Alpaca filled the last session for 1: GOOGL; waiting on a fund's NAV: FXAIX")
+
+
+def test_a_symbol_left_without_the_last_close_is_a_warning():
+    msg, status = P.summarize([_r("AAA"), _r("DIS", rows=0, message="no new bars", stale=True)])
+    assert status == "warning"
+    assert msg.endswith("no close for the last session: DIS")
+
+
+def test_every_symbol_failing_is_still_an_error():
+    _msg, status = P.summarize([_r("AAA", rows=0, failed=True, message="tiingo: HTTP 500"),
+                                _r("BBB", rows=0, failed=True, message="tiingo: HTTP 500")])
+    assert status == "error"
+
+
+def test_a_known_missing_dividend_is_put_back_and_kept(cfg, tmp_path):
+    store = Store.open(cfg.db_path)
+    store.write_prices("FXAIX", [PriceBar("2026-07-10", 263.26, 263.26), PriceBar("2026-07-13", 261.0, 261.0)], "tiingo")
+    fixes = tmp_path / "fixes.csv"
+    fixes.write_text('symbol,date,dividend,source\nFXAIX,2026-07-10,0.695,"a note"\nVTI,2026-01-02,0.5,"none stored"\n')
+    assert P.apply_dividend_fixes(store, P.read_dividend_fixes(fixes)) == ["FXAIX 2026-07-10"]
+    assert store.query("SELECT dividend FROM prices WHERE symbol='FXAIX' AND date='2026-07-10'")[0][0] == 0.695
+    # a provider rewriting the row with no dividend is put right again; one with its own dividend is left alone
+    store.write_prices("FXAIX", [PriceBar("2026-07-10", 263.26, 263.26)], "tiingo")
+    assert P.apply_dividend_fixes(store, P.read_dividend_fixes(fixes)) == ["FXAIX 2026-07-10"]
+    store.write_prices("FXAIX", [PriceBar("2026-07-10", 263.26, 263.26, 0.7)], "tiingo")
+    assert P.apply_dividend_fixes(store, P.read_dividend_fixes(fixes)) == []
+    store.close()
+
+
+def test_the_shipped_fixes_read():
+    rows = P.read_dividend_fixes(P.DIVIDEND_FIXES)
+    assert ("FXAIX", "2026-07-10", 0.695) in rows

@@ -48,6 +48,31 @@ def test_import_directory_and_unknown(tmp_path: Path, fixtures: Path, capsys):
     assert "notes.csv: skipped" in out and "unrecognized" in out
 
 
+def test_import_leaves_shillers_file_for_the_sync(tmp_path: Path, fixtures: Path, capsys):
+    import shutil
+
+    cli.main(["--root", str(tmp_path), "init"])
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    shutil.copy(fixtures / "Portfolio_Positions_Jan-15-2026.csv", exports)
+    (exports / "ie_data.xls").write_bytes(b"his file")
+    rc = cli.main(["--root", str(tmp_path), "import", str(exports)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "Portfolio_Positions_Jan-15-2026.csv: fidelity_positions, 4 rows" in out
+    # outside the inbox no sync ever sees it: the line says where it has to go, not that it was left for the sync
+    assert "unrecognized" not in out and "ie_data.xls: drop it into the inbox" in out
+    assert "left for fdc sync" not in out and (exports / "ie_data.xls").exists()
+    rc = cli.main(["--root", str(tmp_path), "import", str(exports / "ie_data.xls")])      # named on its own, too
+    out = capsys.readouterr().out
+    assert rc == 0 and "unrecognized" not in out and "ie_data.xls: drop it into the inbox" in out
+    # in the inbox it is where the market step looks: left for the sync
+    (tmp_path / "inbox" / "ie_data.xls").write_bytes(b"his file")
+    rc = cli.main(["--root", str(tmp_path), "import", str(tmp_path / "inbox")])
+    out = capsys.readouterr().out
+    assert rc == 0 and "ie_data.xls: left for fdc sync" in out and "drop it into the inbox" not in out
+    assert (tmp_path / "inbox" / "ie_data.xls").exists()
+
+
 def test_sync_delegates_and_prints(tmp_path: Path, monkeypatch, capsys):
     cli.main(["--root", str(tmp_path), "init"])
     captured = {}

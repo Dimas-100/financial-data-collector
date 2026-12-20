@@ -361,3 +361,162 @@ def test_a_fraction_that_is_not_its_verdicts_is_held(store, cfg, verdict, fracti
         _week(store, verdict, fraction, [("VOO", 10)])
     f = _one(store, cfg)
     assert f.severity == "hold" and "fraction" in f.message
+
+
+# ---- Opportunity system, Task 5: a line to a name the gates bar --------------------------------------------------------
+
+GATED_TARGETS = {
+    "last_revised": "2026-11-01",
+    "brokerage": [
+        {"ticker": "AAPL", "target": 5, "tier": "core", "conviction": "low", "audited": "2026-10-01", "reviewed": "2026-10-01"},
+        {"ticker": "KO", "target": 5, "tier": "core", "conviction": "medium", "reviewed": "2026-10-01"},
+        {"ticker": "JNJ", "target": 5, "tier": "core", "conviction": "high", "audited": "2026-10-01", "reviewed": "2026-10-01"},
+        {"ticker": "VOO", "target": 50},
+    ],
+}
+
+
+def _gated_cfg(cfg, tmp_path, doc=GATED_TARGETS):
+    path = tmp_path / "gated.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return _with_targets(cfg, path)
+
+
+def test_a_line_to_a_low_conviction_name_is_held(store, cfg, tmp_path):
+    _open(store, [("VOO", 60), ("AAPL", 40)])
+    f = _one(store, _gated_cfg(cfg, tmp_path))
+    assert f.severity == "hold" and "a line to a name the targets file bars from new money: AAPL" in f.message
+    assert f.evidence == {"barred_names": ["AAPL"]}
+
+
+def test_a_line_to_a_name_with_no_audit_date_is_held(store, cfg, tmp_path):
+    _open(store, [("KO", 40)])
+    f = _one(store, _gated_cfg(cfg, tmp_path))
+    assert f.severity == "hold" and "bars from new money: KO" in f.message and f.evidence == {"barred_names": ["KO"]}
+
+
+def test_a_gated_name_in_good_standing_and_an_ungated_one_are_clean(store, cfg, tmp_path):
+    _open(store, [("JNJ", 40), ("VOO", 60)])
+    assert check_split.split(_ctx(store, _gated_cfg(cfg, tmp_path))) == []
+
+
+@pytest.mark.parametrize("field, value", [("conviction", "Medium"), ("conviction", None), ("audited", "11/09/2026"),
+                                          ("audited", "2026-13-01"), ("audited", 20261001)])
+def test_a_misspelled_gate_value_bars_the_name(store, cfg, tmp_path, field, value):
+    entry = dict(GATED_TARGETS["brokerage"][2], **{field: value})            # JNJ, otherwise in good standing
+    doc = dict(GATED_TARGETS, brokerage=[entry, {"ticker": "VOO", "target": 50}])
+    _open(store, [("JNJ", 40), ("VOO", 60)])
+    f = _one(store, _gated_cfg(cfg, tmp_path, doc))
+    assert f.severity == "hold" and f.evidence == {"barred_names": ["JNJ"]}
+
+
+def test_a_gated_pct_of_brokerage_entry_is_barred_under_the_brokerage_wherever_it_is_filed(store, cfg, tmp_path):
+    doc = {"roth": [{"ticker": "GLD", "target": 5, "type": "pct_of_brokerage", "conviction": "low", "audited": "2026-10-01"}]}
+    _open(store, [("GLD", 40)])
+    assert _one(store, _gated_cfg(cfg, tmp_path, doc)).evidence == {"barred_names": ["GLD"]}
+    _open(store, [("GLD", 40)], account="roth")                             # the roth takes no line to it: no target there
+    assert [f.symbol for f in check_split.split(_ctx(store, _gated_cfg(cfg, tmp_path, doc)))] == ["brokerage", "roth"]
+
+
+def test_a_barred_name_joins_the_other_faults_in_one_finding(store, cfg, tmp_path):
+    _open(store, [("AAPL", 80), ("VOO", 60)], cash=100.0)
+    f = _one(store, _gated_cfg(cfg, tmp_path))
+    assert "bars from new money" in f.message and "more than the cash" in f.message
+    assert f.evidence["barred_names"] == ["AAPL"] and f.evidence["lines_total"] == 140
+
+
+# ---- stock lifecycle plan 5, Task 3: a line to a name whose exit stands (his recorded decision to sell out, in the
+# investing folder's `research/pipeline/<T>.json`), read here with this file's own code
+
+EXIT = {"reason": "broken", "decided": "2026-10-28T15:00:00Z", "cancelled": None, "closed": None}
+ENDED = "2026-10-29T09:00:00Z"
+
+
+def _exit_cfg(cfg, tmp_path, **files):
+    """The config with an invented investing folder whose `research/pipeline/` holds one `<name>.json` per keyword:
+    a dict (or None) as a status file's `exit`, a string as the file's own text."""
+    folder = tmp_path / "investing" / "research" / "pipeline"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, body in files.items():
+        text = body if isinstance(body, str) else json.dumps({"ticker": name, "stage": "audited", "exit": body})
+        (folder / f"{name}.json").write_text(text, encoding="utf-8")
+    return replace(cfg, investing_dir=tmp_path / "investing")
+
+
+def test_a_line_to_an_exiting_name_is_held(store, cfg, tmp_path):
+    pid = _open(store, [("VOO", 60), ("JNJ", 40)])
+    f = _one(store, _exit_cfg(cfg, tmp_path, JNJ=EXIT))
+    assert (f.severity, f.field) == ("hold", f"proposal:{pid}")
+    assert f.message == "a line to a name whose exit is decided: JNJ"
+    assert f.evidence == {"exiting_names": ["JNJ"]}
+
+
+def test_an_exit_taken_back_or_closed_or_of_another_name_is_clean(store, cfg, tmp_path):
+    _open(store, [("VOO", 60), ("JNJ", 40)])
+    files = {"JNJ": dict(EXIT, cancelled=ENDED), "VOO": dict(EXIT, closed=ENDED), "KO": EXIT, "MSFT": None}
+    assert check_split.split(_ctx(store, _exit_cfg(cfg, tmp_path, **files))) == []
+    assert check_split.split(_ctx(store, replace(cfg, investing_dir=None))) == []            # no folder: no exit
+    assert check_split.split(_ctx(store, replace(cfg, investing_dir=tmp_path / "missing"))) == []
+
+
+def test_an_exit_holds_a_line_in_any_account_and_tickers_read_through_canonical(store, cfg, tmp_path):
+    _open(store, [("VOO", 40)], account="roth")
+    _open(store, [("BRK.B", 40), ("VOO", 60)])
+    c = _exit_cfg(_gated_cfg(cfg, tmp_path, {"brokerage": [{"ticker": "BRKB", "target": 5}, {"ticker": "VOO", "target": 50}],
+                                             "roth": [{"ticker": "VOO", "target": 40}]}),
+                  tmp_path, **{"BRK-B": EXIT, "VOO": EXIT})
+    got = {f.symbol: f.evidence for f in check_split.split(_ctx(store, c))}
+    assert got == {"brokerage": {"exiting_names": ["BRK.B", "VOO"]}, "roth": {"exiting_names": ["VOO"]}}
+
+
+def test_only_a_file_named_by_a_ticker_is_read_for_an_exit(store, cfg, tmp_path):
+    _open(store, [("VOO", 60), ("JNJ", 40)])
+    c = _exit_cfg(cfg, tmp_path, **{"JNJ-close": EXIT, "voo": EXIT, "JNJ": None})
+    folder = c.investing_dir / "research" / "pipeline"
+    (folder / "VOO-audit.md").write_text("not a status file", encoding="utf-8")
+    (folder / "VOO.json.tmp").write_text(json.dumps({"exit": EXIT}), encoding="utf-8")
+    assert check_split.split(_ctx(store, c)) == []
+
+
+def test_an_exit_whose_times_are_not_as_written_is_read_by_the_rule(store, cfg, tmp_path):
+    _open(store, [("VOO", 60), ("JNJ", 40)])
+    # empty means empty: a decided time that did not read still stands, an end that is anything at all has ended
+    c = _exit_cfg(cfg, tmp_path, JNJ={"decided": "last week"}, VOO=dict(EXIT, cancelled="yes"))
+    assert _one(store, c).evidence == {"exiting_names": ["JNJ"]}
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", "", json.dumps({"exit": "yes"})])
+def test_a_status_file_of_a_lines_name_that_cannot_be_read_warns(store, cfg, tmp_path, text):
+    _open(store, [("VOO", 60), ("JNJ", 40)])
+    c = _exit_cfg(cfg, tmp_path, JNJ=text, KO="{not json")                   # KO is on no line: it says nothing here
+    f = _one(store, c)
+    assert f.severity == "warn"
+    assert f.message == "cannot check a line's name for an exit, its status file cannot be read: JNJ"
+    assert "yes" not in f.message and str(tmp_path) not in f.message
+
+
+def test_an_exit_is_held_without_a_targets_file_and_joins_the_other_faults(store, cfg, tmp_path):
+    _open(store, [("VOO", 80), ("JNJ", 40)], cash=100.0)
+    f = _one(store, _exit_cfg(_with_targets(cfg, tmp_path / "nope.json"), tmp_path, JNJ=EXIT))
+    assert f.severity == "hold" and "whose exit is decided: JNJ" in f.message
+    assert "more than the cash" in f.message and "cannot check hold names" in f.message
+    assert f.evidence["exiting_names"] == ["JNJ"] and f.evidence["lines_total"] == 120
+
+
+def test_a_status_file_whose_kind_cannot_be_told_warns_and_never_raises(store, cfg, tmp_path, monkeypatch):
+    """Asking whether an entry is a file can itself be refused: the name's exit is then not known, which is a warn
+    when a line goes to it, and never an error of the check."""
+    from pathlib import Path
+    _open(store, [("VOO", 60), ("JNJ", 40)])
+    c = _exit_cfg(cfg, tmp_path, JNJ=EXIT, KO=EXIT)
+    real = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.name in ("JNJ.json", "KO.json"):
+            raise PermissionError(13, "denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    f = _one(store, c)
+    assert f.severity == "warn"
+    assert f.message == "cannot check a line's name for an exit, its status file cannot be read: JNJ"

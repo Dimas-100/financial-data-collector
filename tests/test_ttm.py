@@ -60,7 +60,7 @@ def test_new_tables_and_views_exist(store: Store):
     names = {r[0] for r in store.query("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
     assert {"holdings_daily", "cash_daily", "lots", "realized_gains", "reconciliation", "valuation_daily",
             "financial_line_items_ttm", "financials_ttm", "valuation_latest", "portfolio_daily_full"} <= names
-    assert [r[0] for r in store.query("SELECT version FROM schema_version ORDER BY 1")] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+    assert [r[0] for r in store.query("SELECT version FROM schema_version ORDER BY 1")] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65]
 
 
 def test_open_holds_have_a_partial_index(store: Store):                  # 0021: the hold views scan them per row
@@ -81,6 +81,25 @@ def test_ttm_available_from_uses_first_filing(store: Store):
     assert _ttm(store, "total_assets", "2025-12-31") == (5510.0, 1, "2026-02-01")   # value re-reported, availability unchanged
     row = store.query("SELECT available_from FROM financials_ttm WHERE cik=? AND period_end='2025-12-31'", (CIK,))[0]
     assert row[0] == "2026-02-01"
+
+
+def test_a_lesser_line_first_tagged_later_does_not_hold_a_period_back(store: Store):
+    quarters = [("2025-03-31", "2025-05-01"), ("2025-06-30", "2025-08-01"), ("2025-09-30", "2025-11-01"),
+                ("2025-12-31", "2026-02-01")]
+    items = [LineItem(item, "quarter", "", end, 2025, q, 100.0, "X", filed, "x",
+                      first_filed="2026-08-01" if item == "operating_expenses" else filed)
+             for item in ("revenue", "net_income", "operating_expenses") for q, (end, filed) in enumerate(quarters, 1)]
+    store.replace_line_items("0000000009", items)
+    row = store.query("SELECT available_from, operating_expenses FROM financials_ttm WHERE cik='0000000009'")[0]
+    assert tuple(row) == ("2026-02-01", 400.0)
+
+
+def test_a_period_with_no_headline_figure_waits_for_its_last_line(store: Store):
+    store.replace_line_items("0000000009", [
+        LineItem("total_assets", "quarter", "", "2025-12-31", 2025, 4, 5.0, "Assets", "2026-02-01", "x"),
+        LineItem("cash", "quarter", "", "2025-12-31", 2025, 4, 1.0, "Cash", "2026-03-01", "x")])
+    (row,) = store.query("SELECT available_from FROM financials_ttm WHERE cik='0000000009'")
+    assert row[0] == "2026-03-01"
 
 
 def test_other_ppe_capex_gives_a_company_a_free_cash_flow(tmp_path: Path):

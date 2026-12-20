@@ -13,6 +13,7 @@ from ..http import Fetch, HttpError
 from ..models import ConceptRule, Fact, LineItem
 from ..store import Store
 from ..symbols import canonical, is_money_market, to_sec
+from .reports import REPORTERS
 from .sec_cik import load_cik_map, load_fund_tickers, lookup
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
@@ -21,6 +22,9 @@ FUND_TYPES = frozenset({"etf", "mutual_fund", "money_market", "crypto", "fund", 
 # the types the statements never shape: the SEC step skips them and derive clears their line items
 _FOREIGN_FORMS = {"20-F", "20-F/A", "40-F", "6-K"}
 _FUND_NAME = re.compile(r"\b(trust|fund|etf)\b", re.IGNORECASE)
+# a depositary receipt as a broker names it: "... - ADR", "... ADS", "American Depositary Shares", ASML's "New York Shares"
+_DEPOSITARY = re.compile(r"\b(?:ADRs?|ADSs?|American Depositary|Depositary (?:Shares?|Receipts?)|New York (?:Registry )?Shares)\b",
+                         re.IGNORECASE)
 _REVENUE_ENDINGS = ("LeaseIncome", "LeaseRevenue", "RealEstateRevenueNet")
 Rebuild = Callable[[list[Fact], list[ConceptRule]], list[LineItem]]
 
@@ -99,6 +103,19 @@ def classify_filer(facts: list[Fact], sec_name: str | None, revenue_concepts: It
                    for f in facts):
             return "fund"
     return None
+
+
+def names_a_depositary_receipt(description: str | None) -> bool:
+    """The broker's description names a depositary receipt (an ADR or ADS, "New York Shares"): a share of a foreign
+    operating company, never a fund, whatever SEC's company facts hold."""
+    return bool(description and _DEPOSITARY.search(description))
+
+
+def _no_facts_kind(description: str | None) -> str:
+    """The type of a filer in SEC's company map that gives no operating facts: a fund or trust (etf), unless its
+    description names a depositary receipt, whose issuer is a foreign company (TSM was typed etf this way on its first
+    sync, by a rule that looked for us-gaap facts only, and an etf is never fetched again)."""
+    return "foreign_filer" if names_a_depositary_receipt(description) else "etf"
 
 
 def _looks_like_mutual_fund(symbol: str) -> bool:
@@ -188,15 +205,18 @@ def collect_sec(
             if isinstance(e, HttpError) and e.status == 404 and symbol in forced:
                 results.append(SecResult(symbol, cik, message=f"no company facts (404); kept as {asset_type} by [classify]"))
             elif isinstance(e, HttpError) and e.status == 404:
-                # SEC has no XBRL facts for this CIK: a fund or trust, not an operating company
-                store.set_asset_type(symbol, "etf")
-                results.append(SecResult(symbol, cik, message="no company facts (404); classified as etf"))
+                # SEC has no XBRL facts for this CIK: a fund or trust, not an operating company, unless a receipt
+                kind = _no_facts_kind(row["description"])
+                store.set_asset_type(symbol, kind)
+                results.append(SecResult(symbol, cik, message=f"no company facts (404); classified as {kind}"))
             else:
                 results.append(SecResult(symbol, cik, message=f"fetch failed: {e}"))
             sleep(PAUSE_SECONDS)
             continue
         facts = parse_company_facts(data)
-        kind = None if symbol in forced else classify_filer(facts, sec_name or data.get("entityName"), revenue_concepts)
+        # a company read from its own reports is shaped from those, whatever its SEC facts hold
+        kept = symbol in forced or cik in REPORTERS
+        kind = None if kept else classify_filer(facts, sec_name or data.get("entityName"), revenue_concepts)
         if kind:
             # not an operating company the statements can shape: typed, its old lines cleared, skipped by this
             # step from now on (derive clears its lines too, since its old facts stay in sec_facts)
@@ -206,10 +226,11 @@ def collect_sec(
             results.append(SecResult(symbol, cik, facts=len(facts), message=f"classified as {kind}"))
             sleep(PAUSE_SECONDS)
             continue
-        if not has_operating_facts(facts) and symbol not in forced:
-            store.set_asset_type(symbol, "etf")
+        if not has_operating_facts(facts) and not kept:
+            kind = _no_facts_kind(row["description"])
+            store.set_asset_type(symbol, kind)
             store.mark_sec_fetch(symbol, stamp)
-            results.append(SecResult(symbol, cik, facts=len(facts), message="no operating facts; classified as etf"))
+            results.append(SecResult(symbol, cik, facts=len(facts), message=f"no operating facts; classified as {kind}"))
             sleep(PAUSE_SECONDS)
             continue
         store.write_sec_facts(cik, facts)

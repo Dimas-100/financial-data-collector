@@ -112,9 +112,32 @@ def test_yahoo_only_and_sec_only_events():
     assert (yahoo_only.time_source, yahoo_only.eps_source) == ("yahoo", "yahoo")
 
 
-def test_future_yahoo_rows_are_left_out():
-    events = earnings.merge("SMPL", [], [_y((2026, 10, 30), 16), _y((2026, 10, 31), 16, eps=(2.1, None, None))], [], TODAY)
-    assert [e.report_date for e in events] == ["2026-10-30"]
+def test_only_the_next_scheduled_report_is_kept_from_yahoos_future_rows():
+    """Claude OS shows the next report's day and an expected-earnings dot; with every future row left out it had none
+    (the audit of 2026-12-02). Only the nearest one within NEXT_DAYS, with no reported EPS."""
+    events = earnings.merge("SMPL", [], [_y((2026, 10, 30), 16), _y((2026, 10, 31), 16, eps=(2.1, None, None)),
+                                         _y((2027, 1, 30), 16, eps=(2.2, None, None)),
+                                         _y((2027, 8, 30), 16, eps=(2.3, None, None))], [], TODAY)
+    assert [e.report_date for e in events] == ["2026-10-30", "2026-10-31"]
+    nxt = events[1]
+    assert (nxt.eps_expected, nxt.eps_reported, nxt.date_source) == (2.1, None, "yahoo")
+    far = earnings.merge("SMPL", [], [_y((2027, 8, 30), 16, eps=(2.3, None, None))], [], TODAY)
+    assert far == []
+
+
+def test_a_scheduled_date_yahoo_moves_is_dropped():
+    old = earnings.merge("SMPL", [], [_y((2026, 11, 5), 16, eps=(2.1, None, None))], [], TODAY)
+    moved = earnings.merge("SMPL", [], [_y((2026, 11, 12), 16, eps=(2.1, None, None))], old, TODAY)
+    assert [e.report_date for e in moved] == ["2026-11-12"]
+    kept = earnings.merge("SMPL", [], [], old, TODAY)        # an empty answer moves nothing
+    assert [e.report_date for e in kept] == ["2026-11-05"]
+
+
+def test_the_scheduled_row_is_absorbed_by_its_8k():
+    sched = earnings.merge("SMPL", [], [_y((2026, 11, 5), 16, eps=(2.1, None, None))], [], TODAY)
+    later = earnings.merge("SMPL", [("2026-11-05", A1)], [_y((2026, 11, 5), 16, eps=(2.1, 2.3, 9.5))], sched,
+                           date(2026, 11, 6))
+    assert [(e.report_date, e.accession, e.eps_reported) for e in later] == [("2026-11-05", A1, 2.3)]
 
 
 def test_old_event_keeps_its_date_and_eps_when_both_lists_have_dropped_it():
@@ -297,14 +320,15 @@ def test_collect_stores_sic_events_and_estimates(store, cfg_with_agent):
     fetch = _Fetch({URL: json.dumps(EARN).encode()})
     (r,) = _collect(store, cfg_with_agent, fetch, _FakeYahoo({"SMPL": SMPL_DATES}, {"SMPL": SMPL_ESTIMATES}))
     assert store.query("SELECT sic FROM securities WHERE symbol = 'SMPL'")[0][0] == 3571
-    assert _events(store) == [("2026-05-01", "sec", A2, 1.6, None), ("2026-07-31", "sec", A1, 2.02, None)]
+    assert _events(store) == [("2026-05-01", "sec", A2, 1.6, None), ("2026-07-31", "sec", A1, 2.02, None),
+                              ("2026-11-05", "yahoo", None, None, "after_close")]     # the next, scheduled
     assert _estimates(store) == [
         ("2026-10-30", "+1q", 2.2, None, None, 28, "yfinance", STAMP),
         ("2026-10-30", "+1y", 9.0, None, 9.9, 38, "yfinance", STAMP),
         ("2026-10-30", "0q", 2.1, 1.9, 2.3, 30, "yfinance", STAMP),
         ("2026-10-30", "0y", 8.0, 7.5, 8.4, 40, "yfinance", STAMP),
     ]
-    assert (r.symbol, r.events, r.estimates, r.failed, r.message) == ("SMPL", 2, 4, False, "")
+    assert (r.symbol, r.events, r.estimates, r.failed, r.message) == ("SMPL", 3, 4, False, "")
     assert _marked(store) == "2026-10-30"
     (url, headers), = fetch.calls
     assert url == URL and headers["User-Agent"] == AGENT
@@ -315,7 +339,8 @@ def test_without_sec_user_agent_the_yahoo_part_still_runs(store, cfg):
     (r,) = _collect(store, cfg, fetch, _FakeYahoo({"SMPL": SMPL_DATES}, {"SMPL": SMPL_ESTIMATES}))
     assert fetch.calls == [] and not r.failed and _marked(store) == "2026-10-30"
     assert _events(store) == [("2026-04-30", "yahoo", None, 1.6, "after_close"),
-                              ("2026-07-30", "yahoo", None, 2.02, "after_close")]
+                              ("2026-07-30", "yahoo", None, 2.02, "after_close"),
+                              ("2026-11-05", "yahoo", None, None, "after_close")]     # the next, scheduled
     assert len(_estimates(store)) == 4
     assert store.query("SELECT sic FROM securities WHERE symbol = 'SMPL'")[0][0] is None
 
@@ -365,12 +390,14 @@ def test_a_failed_sec_fetch_keeps_yahoo_and_is_asked_again(store, cfg_with_agent
     (r,) = _collect(store, cfg_with_agent, down, yahoo_client)
     assert r.failed and "SEC" in r.message and "503" in r.message and _marked(store) is None
     assert _events(store) == [("2026-04-30", "yahoo", None, 1.6, "after_close"),
-                              ("2026-07-30", "yahoo", None, 2.02, "after_close")]
+                              ("2026-07-30", "yahoo", None, 2.02, "after_close"),
+                              ("2026-11-05", "yahoo", None, None, "after_close")]     # the next, scheduled
     assert len(_estimates(store)) == 4
     healthy = _Fetch({URL: json.dumps(EARN).encode()})
     (r,) = _collect(store, cfg_with_agent, healthy, yahoo_client, now=NOW.replace(hour=14))
     assert len(healthy.calls) == 1 and not r.failed and _marked(store) == "2026-10-30"
-    assert _events(store) == [("2026-05-01", "sec", A2, 1.6, None), ("2026-07-31", "sec", A1, 2.02, None)]
+    assert _events(store) == [("2026-05-01", "sec", A2, 1.6, None), ("2026-07-31", "sec", A1, 2.02, None),
+                              ("2026-11-05", "yahoo", None, None, "after_close")]     # the next, scheduled
 
 
 def test_a_failed_yahoo_ask_still_stores_the_sec_dates_and_is_asked_again(store, cfg_with_agent):
@@ -641,8 +668,8 @@ def test_the_earnings_step_reports_what_it_did(tmp_path):
     yahoo_client = _FakeYahoo({"SMPL": SMPL_DATES}, {"SMPL": SMPL_ESTIMATES})
     rep = sync.run_sync(cfg, only=["earnings"], fetch=fetch, now=NOW, yahoo=yahoo_client, sleep=lambda s: None)
     step = rep.steps[0]
-    assert (step.step, step.status, step.rows) == ("earnings", "ok", 10)         # 2 events + 4 estimates + 1 sector + 3 8-Ks
-    assert step.message == "1 companies asked, 2 events changed, 4 estimate rows written, 1 sectors changed, 3 8-Ks new"
+    assert (step.step, step.status, step.rows) == ("earnings", "ok", 11)   # 2 events + the scheduled one + 4 estimates + 1 sector + 3 8-Ks
+    assert step.message == "1 companies asked, 3 events changed, 4 estimate rows written, 1 sectors changed, 3 8-Ks new"
     again = sync.run_sync(cfg, only=["earnings"], fetch=fetch, now=NOW, yahoo=yahoo_client, sleep=lambda s: None)
     assert again.steps[0].message == "0 companies asked, 0 events changed, 0 estimate rows written, 0 sectors changed, 0 8-Ks new"
     assert again.steps[0].status == "skipped"                          # nothing asked says nothing about the network
@@ -655,7 +682,7 @@ def test_the_earnings_step_without_sec_user_agent_says_so_and_is_ok(tmp_path):
                         sleep=lambda s: None)
     step = rep.steps[0]
     assert step.status == "ok"
-    assert step.message == "SEC part skipped: SEC_USER_AGENT is not set; 1 companies asked, 2 events changed, 0 estimate rows written, 0 sectors changed, 0 8-Ks new"
+    assert step.message == "SEC part skipped: SEC_USER_AGENT is not set; 1 companies asked, 3 events changed, 0 estimate rows written, 0 sectors changed, 0 8-Ks new"
 
 
 def test_the_earnings_step_names_failures_and_is_an_error_only_when_all_failed(tmp_path):

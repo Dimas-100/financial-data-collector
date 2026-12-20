@@ -13,6 +13,7 @@ from pathlib import Path
 from rich.text import Text
 
 from . import __version__, heartbeat, http, ui
+from .collectors import market_history
 from .config import ConfigError, init_project, load_config
 from .connections import service, simplefin
 from .connections.base import ConnectionFailed
@@ -22,6 +23,7 @@ from .connections.redact import redact
 from .ingest import ingest_file
 from .readonly import UnsafeSql, run_readonly
 from .store import Store
+from .symbols import canonical
 from .sync import ORIGINS, STALE_HOURS, STEPS, run_sync
 
 SNAPTRADE_SITE = "https://dashboard.snaptrade.com/"
@@ -37,6 +39,7 @@ SIMPLEFIN_STEPS = (
 )
 _ask = getpass.getpass      # hidden input; tests replace it
 _open = webbrowser.open     # tests replace it
+_sleep = time.sleep         # the pause between SEC requests; tests replace it
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -54,6 +57,11 @@ def _parser() -> argparse.ArgumentParser:
     i = sub.add_parser("import", help="ingest one export file or a folder of them (files are not moved)")
     i.add_argument("path")
     i.add_argument("--account", help="account label for history files that carry none")
+    nw = sub.add_parser("news", help="poll Alpaca's news feed and intraday snapshots once (the news wire)")
+    nw.add_argument("--origin", default="manual", choices=["manual", "scheduled"])
+    fl = sub.add_parser("filing", help="fetch one company's SEC filings now, or one filing of it by accession number")
+    fl.add_argument("symbol")
+    fl.add_argument("accession", nargs="?", help="a filing of that company, such as 0001018724-26-000040")
     sub.add_parser("status", help="last run per step, staleness, row counts")
     q = sub.add_parser("query", help="run a read-only SQL statement")
     q.add_argument("sql")
@@ -140,6 +148,14 @@ def cmd_import(root: Path, args) -> int:
     store = Store.open(cfg.db_path, backup_dir=cfg.backup_dir)
     try:
         for f in files:
+            if market_history.is_shiller_file(f):     # not the file router's: the market step reads it from the inbox
+                if f.resolve().parent == cfg.inbox.resolve():
+                    said = f"{f.name}: left for fdc sync (its market step reads it from the inbox)"
+                else:                                  # anywhere else, no sync ever sees it
+                    said = (f"{f.name}: drop it into the inbox ({cfg.inbox}): fdc sync's market step reads "
+                            "Shiller's file there, and nowhere else")
+                ui.console.print(Text(said, style="yellow"))
+                continue
             r = ingest_file(store, f, account=args.account)
             if r.skipped:
                 ui.console.print(Text(f"{f.name}: skipped - {r.skipped}", style="yellow"))
@@ -199,6 +215,139 @@ def _check_line(store: Store) -> Text:
     if c.stale:
         line += "  STALE"
     return Text(line, style="dark_orange" if c.stale or c.errored else "")
+
+
+def cmd_news(root: Path, args) -> int:
+    """One poll of the news wire, recorded as step "news" in sync_runs. It waits up to 30 s for a sync's write lock;
+    a lock it can't get is one line and the next poll catches up from the cursor."""
+    import json as _json
+    import uuid
+
+    from .collectors import news
+
+    cfg = load_config(root)
+    if not (cfg.apca_key_id and cfg.apca_secret):
+        ui.console.print(Text("news: no Alpaca key (APCA_API_KEY_ID / APCA_API_SECRET_KEY in .env); skipped"))
+        return 0
+    store = Store.open(cfg.db_path, backup_dir=cfg.backup_dir)
+    store.conn.execute("PRAGMA busy_timeout=30000")
+    started = datetime.now(timezone.utc)
+    run_id = f"news-{started.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+    def fetch(url: str, headers: dict) -> bytes:
+        return http.fetch(url, headers=headers, retries=2)
+
+    try:
+        stories, quotes = news.poll(store, fetch, cfg.apca_key_id, cfg.apca_secret, started)
+        status, msg, code = "ok", f"{stories} stories, {quotes} quotes", 0
+    except news.NewsError as e:
+        status, msg, code, stories = "error", str(e), 1, 0
+    except Exception as e:  # noqa: BLE001 - a locked database or anything else: one line, next poll catches up
+        status, msg, code, stories = "error", f"{type(e).__name__}: {e}", 1, 0
+    try:
+        store.log_run(run_id, "news", status, stories, msg, started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), origin=args.origin)
+    except Exception:  # noqa: BLE001 - the line below still says how it went
+        pass
+    ui.console.print(Text(f"news: {msg}", style="dark_orange" if code else ""))
+    return code
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)       # tests replace it
+
+
+FILING_DOWNLOADS = 6        # `fdc filing SYMBOL` downloads at most this many of the name's newest documents
+
+
+def cmd_filing(root: Path, args) -> int:
+    """List one company's filings at SEC and download its newest missing documents (or one filing, by accession), now.
+    This is what Claude OS's "Fetch now" runs. It waits for a running sync, is recorded as step "filing" in sync_runs
+    and prints one line; exit 0 on success, 1 on a problem (an unknown symbol, a failed request), 2 when the SEC
+    User-Agent isn't set. With an accession the exit code says whether that filing now has a stored file (0) or not (1,
+    e.g. it isn't one of the company's); a problem listing the company's filings is then a note on the success line."""
+    import uuid
+
+    from .collectors import filings as filings_mod
+    from .collectors import sec_cik
+
+    cfg = load_config(root)
+    if not cfg.sec_user_agent:
+        raise ConfigError("SEC_USER_AGENT is not set; SEC refuses anonymous clients (see .env.example)")
+    folder = cfg.filings.dir
+    if folder is None:
+        raise ConfigError("no filings folder: set [filings] dir in config.toml")
+    agent = cfg.sec_user_agent
+    symbol = canonical(args.symbol)
+    waited = heartbeat.wait_for_turn(cfg.heartbeat_path, now=_now(), sleep=time.sleep)
+    if waited:
+        ui.console.print(Text(f"waited {waited:.0f} s for another sync"))
+    store = Store.open(cfg.db_path, backup_dir=cfg.backup_dir)
+    store.conn.execute("PRAGMA busy_timeout=30000")
+    started = _now()
+    run_id = f"filing-{started.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+    asked = 0           # requests made to SEC this run: a pause comes before every one after the first
+
+    def fetch(url: str, headers: dict) -> bytes:
+        nonlocal asked
+        asked += 1
+        return http.fetch(url, headers=headers, retries=2)
+
+    def pace() -> None:
+        if asked:
+            _sleep(filings_mod.PAUSE_SECONDS)
+
+    rows, problems, line = 0, [], ""
+    listed = fetched = 0
+    stored = False          # with an accession: its document is now saved
+    try:
+        on_record, cik = store.security_cik(symbol)
+        if not cik:         # not recorded yet: SEC's own ticker list says whether it files
+            found = sec_cik.lookup(sec_cik.load_cik_map(cfg.cache_dir / "company_tickers.json", fetch, agent, started),
+                                   symbol)
+            if found is None:
+                problems.append(f"{symbol}: no SEC filer on record")
+            else:
+                cik, name = found
+                if not on_record:
+                    store.upsert_security(symbol, description=name, asset_type="stock")
+                store.set_security_cik(symbol, cik, name)
+        if cik:
+            names = [(symbol, cik)]
+            pace()          # after the ticker list, when it was asked for
+            res = filings_mod.collect_filings(store, names, folder, fetch=fetch, sleep=_sleep, user_agent=agent,
+                                              today=started.date(), now=started,
+                                              max_downloads=0 if args.accession else FILING_DOWNLOADS)
+            fetched, listed = res.fetched, res.listed
+            problems += res.problems
+            if args.accession:
+                pace()
+                problem = filings_mod.fetch_one(store, symbol, args.accession.strip(), folder, fetch=fetch,
+                                                user_agent=agent, now=started, pause=pace)
+                if problem:
+                    problems.append(f"{symbol}: {problem}")
+                else:
+                    fetched = 1
+                    stored = True
+            rows = res.new + fetched
+            line = f"{symbol}: {res.new} new, {fetched} fetched"
+    except Exception as e:  # noqa: BLE001 - a locked database, SEC down, anything: one line, the next run catches up
+        problems.append(f"{symbol}: {type(e).__name__}: {e}")
+    if stored:          # the filing asked for is saved: a problem listing the company's filings is a note, not a failure
+        msg = redact("; ".join([line, *problems]), [agent])
+    else:
+        msg = redact("; ".join(problems) if problems else line, [agent])
+    # as the sync step: SEC answering nothing at all (no list read, no document saved) is an error, other problems a warning
+    status = "ok" if not problems else "error" if not (listed or fetched) else "warning"
+    try:
+        store.log_run(run_id, "filing", status, rows, msg, started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), origin="manual")
+    except Exception:  # noqa: BLE001 - the line below still says how it went
+        pass
+    store.close()
+    ui.console.print(Text(msg, style="dark_orange" if problems else ""))
+    return 1 if problems and not stored else 0
 
 
 def cmd_query(root: Path, args) -> int:
@@ -452,6 +601,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_sync(root, args)
         if args.cmd == "import":
             return cmd_import(root, args)
+        if args.cmd == "news":
+            return cmd_news(root, args)
+        if args.cmd == "filing":
+            return cmd_filing(root, args)
         if args.cmd == "status":
             return cmd_status(root)
         if args.cmd == "query":

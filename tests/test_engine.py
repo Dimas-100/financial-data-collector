@@ -1,6 +1,7 @@
 """The engine step: it runs only once a check run covers the newest derive, reads held values as missing, and writes
 one row per symbol and metric at the symbol's newest final close (this file: the frame and the price shape)."""
 import json
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,7 +19,7 @@ NOW_S = "2026-10-30T12:00:00Z"
 CHECKED = "2026-10-30T12:05:00Z"
 FETCHED = datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc)      # after every bar's close: all final
 END = "2026-10-29"
-PRICE_METRICS = ("off_high_52w", "vs_200d", "week_vs_market", "week_vs_sector")
+PRICE_METRICS = ("off_high_52w", "vs_200d", "week_vs_market", "week_vs_sector", "volatility_2y")
 
 
 @pytest.fixture
@@ -134,7 +135,7 @@ def test_price_shape(store, cfg):
     _spy(store)
     _cover(store)
     rep = engine.run(store, cfg)
-    assert rep.skipped is None and rep.symbols == 1 and rep.scores == 4 and rep.held == 0
+    assert rep.skipped is None and rep.symbols == 1 and rep.scores == 5 and rep.held == 0
     assert rep.moves == 3              # 125 -> 100 the day after the spike (1d and 5d), 100 -> 95 on the last day (1d)
     rows = _scores(store, "AAA")
     assert set(rows) == set(PRICE_METRICS) and {r["date"] for r in rows.values()} == {END}
@@ -190,7 +191,7 @@ def test_price_shape_is_pure():
     bars = [(d, 100.0, 0.0, 1.0, "tiingo", None) for d in _weekdays(END, 3)]
     rows = price_shape("AAA", END, bars, None, None)
     assert [r.metric for r in rows] == list(PRICE_METRICS)
-    assert len(rows) == 4 and all(r.status == "not_enough_history" for r in rows)
+    assert len(rows) == 5 and all(r.status == "not_enough_history" for r in rows)
 
 
 def test_a_split_does_not_bend_the_high_or_the_average(store, cfg):     # Review Focus 1
@@ -276,7 +277,7 @@ def test_a_price_hold_on_the_newest_day_holds_the_shape(store, cfg):
     _cover(store)
     rep = engine.run(store, cfg)
     rows = _scores(store, "AAA")
-    assert rep.held == 4
+    assert rep.held == 5
     for m in PRICE_METRICS:
         assert (rows[m]["status"], rows[m]["value"], rows[m]["date"]) == ("held", None, END)
         assert rows[m]["status_reason"] == "a second source disagrees" and rows[m]["inputs"] == ",close,"
@@ -430,7 +431,7 @@ def test_second_run_changes_no_row(store, cfg):                         # same r
     before = store.conn.total_changes
     engine.run(store, cfg)
     second = [tuple(r) for r in store.query("SELECT * FROM valuation_scores_raw ORDER BY symbol, metric")]
-    assert first == second and len(first) == 4
+    assert first == second and len(first) == 5
     assert store.conn.total_changes == before                                 # nothing rewritten
 
 
@@ -439,7 +440,7 @@ def test_a_skipped_run_keeps_the_rows_it_had(store, cfg):
     store.log_run("r2", "derive", "ok", 0, "", NOW_S, NOW_S, "manual")
     rep = engine.run(store, cfg)
     assert rep.skipped == "waiting for a check run to cover derive r2"
-    assert store.query("SELECT COUNT(*) FROM valuation_scores_raw")[0][0] == 4
+    assert store.query("SELECT COUNT(*) FROM valuation_scores_raw")[0][0] == 5
 
 
 # ---- the sync step --------------------------------------------------------------------------------------------------
@@ -449,9 +450,90 @@ def test_engine_step_message(store, cfg):
     _spy(store)
     _cover(store)
     rows, msg, status = sync._step_engine(store, cfg, progress=lambda d: None)
-    assert (rows, msg, status) == (7, "1 symbols, 4 scores (0 held), 3 moves; checks: 0 holds, 0 warnings, 0 errors; split: no targets file", "ok")
+    assert (rows, msg, status) == (8, "1 symbols, 5 scores (0 held), 3 moves; picks: no [scoreboard] benchmark; "
+                                      "scoreboard: no [scoreboard] go_live; figures: no tracking folder; "
+                                      "news log: 0 new; checks: 0 holds, 0 warnings, 0 errors; split: no targets file; "
+                                      "band record: 1 new of 1; checkpoints: 0 new", "ok")
+
+
+def test_engine_step_reads_one_clock_for_the_engine_and_the_records(store, cfg, monkeypatch):
+    """With no `now` given, the engine (the since-review window's day of his call) and the records read the same
+    clock, taken once before the engine runs: the D8 day cannot differ across New York midnight within one step."""
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def run(store, cfg, *, now=None):
+        seen["engine"] = now
+        return engine.EngineReport(0, 0, 0, 0, None, CHECKED)
+
+    def records(store, cfg, at):
+        seen["records"] = at
+        raise Stop
+
+    monkeypatch.setattr(sync.engine_mod, "run", run)
+    monkeypatch.setattr(sync, "_records", records)
+    with pytest.raises(Stop):
+        sync._step_engine(store, cfg, progress=lambda d: None)
+    assert isinstance(seen["engine"], datetime) and seen["engine"] is seen["records"]
+    with pytest.raises(Stop):
+        sync._step_engine(store, cfg, progress=lambda d: None, now=FETCHED)
+    assert seen["engine"] is seen["records"] is FETCHED
 
 
 def test_engine_step_skips_without_coverage(store, cfg):
     rows, msg, status = sync._step_engine(store, cfg, progress=lambda d: None)
     assert (rows, status) == (0, "skipped") and msg.endswith("no derive has finished yet")
+
+
+# ---- own volatility -------------------------------------------------------------------------------------------------
+
+def _daily(first: str, closes: list[float], splits: dict[int, float] | None = None) -> list[tuple]:
+    start = date.fromisoformat(first)
+    return [((start + timedelta(days=i)).isoformat(), c, 0.0, (splits or {}).get(i, 1.0), "test", None)
+            for i, c in enumerate(closes)]
+
+
+def test_volatility_is_the_annualised_sd_of_two_years_of_daily_returns():
+    bars = _daily("2024-10-29", [100.0 if i % 2 == 0 else 101.0 for i in range(732)])
+    row = {r.metric: r for r in price_shape("AAA", bars[-1][0], bars, None, None)}["volatility_2y"]
+    assert row.status == "ok" and row.value == pytest.approx(math.log(1.01) * math.sqrt(252), rel=2e-3)
+    assert (row.percentile_5y, row.band, row.inputs) == (None, None, ("close",))
+    assert [s["kind"] for s in row.sources] == ["price", "derived"]
+    assert row.sources[1]["label"].startswith("adjusted closes 2024-10-30..2026-10-30 (")
+    assert row.value == round(row.value, 6)
+
+
+def test_volatility_needs_a_close_seven_hundred_days_back():
+    bars = _daily("2025-01-01", [100.0] * 600)
+    row = {r.metric: r for r in price_shape("AAA", bars[-1][0], bars, None, None)}["volatility_2y"]
+    assert row.status == "not_enough_history" and "700 days back" in row.status_reason
+    assert row.value is None and "the first is 2025-01-01" in row.status_reason
+
+
+def test_volatility_is_not_bent_by_a_split():
+    plain = [100.0 if i % 2 == 0 else 101.0 for i in range(732)]
+    halved = [c / 2 if i >= 400 else c for i, c in enumerate(plain)]
+    a = {r.metric: r for r in price_shape("AAA", "2026-10-30", _daily("2024-10-29", plain), None, None)}
+    b = {r.metric: r for r in price_shape("AAA", "2026-10-30", _daily("2024-10-29", halved, {400: 2.0}), None, None)}
+    assert b["volatility_2y"].value == pytest.approx(a["volatility_2y"].value, rel=1e-6)
+
+
+def test_volatility_is_the_last_row_even_with_a_very_short_history():
+    bars = [(d, 100.0, 0.0, 1.0, "tiingo", None) for d in _weekdays(END, 3)]
+    rows = price_shape("AAA", END, bars, None, None)
+    assert rows[-1].metric == "volatility_2y" and rows[-1].status == "not_enough_history"
+    assert rows[-1].value is None
+
+
+def test_a_symbol_with_a_short_history_publishes_no_volatility_number_and_says_why(store, cfg):
+    _aaa(store)                                   # 260 weekday bars: a year, not two
+    _spy(store)
+    _cover(store)
+    engine.run(store, cfg)
+    r = _scores(store, "AAA")["volatility_2y"]
+    assert (r["status"], r["value"]) == ("not_enough_history", None)
+    assert "needs a close 700 days back; the first is " in r["status_reason"]
+    ro = [tuple(x) for x in store.query("SELECT symbol, value, factor, status FROM own_volatility ORDER BY symbol")]
+    assert ("AAA", None, None, "not_enough_history") in ro

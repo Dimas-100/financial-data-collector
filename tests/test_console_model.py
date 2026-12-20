@@ -68,17 +68,27 @@ def test_overview_fresh_project(project):
     assert ov.universe_size == 0            # nothing ingested yet, no watchlist: nobody to follow
 
 
+def test_shillers_file_in_the_inbox_is_not_a_file_waiting(project):
+    """His file is the market step's to read, not the file router's: the inbox row counts what `ingest` will take."""
+    (project.inbox / "ie_data.xls").write_bytes(b"his file")
+    by = {s.name: s for s in M.load_overview(project, now=NOW, heartbeat_read=lambda p: None).sources}
+    assert by["inbox files"].state == "1 file waiting"                  # the positions export alone
+    (project.inbox / "Portfolio_Positions_Jan-15-2026.csv").unlink()
+    by = {s.name: s for s in M.load_overview(project, now=NOW, heartbeat_read=lambda p: None).sources}
+    assert by["inbox files"].state == "empty"
+
+
 def test_overview_after_a_sync(project, fixtures: Path, monkeypatch):
     rep = sync.run_sync(project, fetch=lambda url, headers: (_ for _ in ()).throw(Exception("offline")),
                         now=NOW, yf=lambda s, d: [], sleep=lambda s: None, only=["ingest", "derive"], origin="console")
-    assert [s.status for s in rep.steps] == ["ok", "ok"]
+    assert [s.status for s in rep.steps] == ["warning", "ok"]          # the fixture's export is weeks old
     ov = M.load_overview(project, now=NOW, heartbeat_read=lambda p: None)
     by = {s.step: s for s in ov.steps}
-    assert by["ingest"].status == "ok" and by["ingest"].rows > 0 and by["prices"].status == "never"
+    assert by["ingest"].status == "warning" and by["ingest"].rows > 0 and by["prices"].status == "never"
     assert ov.latest_snapshot is not None
     assert len(ov.runs) == 1
     run = ov.runs[0]
-    assert run.origin == "console" and run.statuses == ("", "ok", "", "", "", "", "", "ok", "", "", "") and run.errors == 0
+    assert run.origin == "console" and run.statuses == ("", "warning", "", "", "", "", "", "", "", "", "ok", "", "", "", "", "") and run.errors == 0
     src = {s.name: s for s in ov.sources}
     assert src["inbox files"].state == "empty" and src["inbox files"].last != "never"
     assert "file" in src["broker export folder"].last
@@ -112,8 +122,8 @@ def test_run_summary_marks_absent_steps():
     ]
     runs = M.summarize_runs(rows)
     assert [r.run_id for r in runs] == ["b", "a"]
-    assert runs[0].statuses == ("", "ok", "error", "", "", "", "", "", "", "", "") and runs[0].errors == 1 and runs[0].rows == 1
-    assert runs[0].seconds == 2.0 and runs[1].statuses == ("", "", "ok", "", "", "", "", "", "", "", "")
+    assert runs[0].statuses == ("", "ok", "error", "", "", "", "", "", "", "", "", "", "", "", "", "") and runs[0].errors == 1 and runs[0].rows == 1
+    assert runs[0].seconds == 2.0 and runs[1].statuses == ("", "", "ok", "", "", "", "", "", "", "", "", "", "", "", "", "")
 
 
 def test_sources_inbox_missing_and_connections(project):

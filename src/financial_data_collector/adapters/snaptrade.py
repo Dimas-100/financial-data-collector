@@ -1,9 +1,16 @@
-"""investing's SnapTrade export (live-positions.json, snapshots/, live-activity.json).
+"""investing's Fidelity export (live-positions.json, snapshots/, live-activity.json).
 
-Owner-only source. Shapes are those written by investing/pipeline/export_positions.mjs:
-  live-positions.json  {fetchedAt, accounts[{label, slug, holdings[], cash[], totalMarketValue}]}
+Owner-only source. Written by investing/pipeline/export_positions.mjs (SnapTrade) or, from the cutover on, by
+finance's Plaid export (sync/plaid), in the same shapes:
+  live-positions.json  {fetchedAt, source?, accounts[{label, slug, holdings[], cash[], totalMarketValue}]}
   live-activity.json   {fetchedAt, activities[{tradeDate, settlementDate, type, symbol, units,
-                        price, amount, fee, accountLabel}]}
+                        price, amount, fee, accountLabel, source?, taxYear?}]}
+`taxYear` ("current" / "prior", Plaid's export only) is an IRA contribution's tax year; it is kept in the row's
+description ("CONTRIBUTION PRIOR YEAR"), which no dedupe key reads. A Plaid row's `TRANSFER` is Fidelity's
+"TRANSFERRED ..." and is stored `transfer`; SnapTrade's own TRANSFER rows (same-day +X / -X pairs inside one account)
+stay `other`, as they were stored: the type is in the dedupe key, so reading them anew would store each twice.
+`source` ("plaid" or "snaptrade") says which feed wrote the file or the row; a file or row without it is
+SnapTrade's. The adapter and its config keep the name snaptrade; only the stored label follows the file.
 Dates are taken from the UTC timestamps as written; never converted to local time.
 """
 from __future__ import annotations
@@ -18,6 +25,8 @@ from .base import infer_account_type
 SOURCE = "snaptrade"
 ACTIVITY_TYPES = {"BUY": "buy", "SELL": "sell", "DIVIDEND": "dividend", "CONTRIBUTION": "contribution",
                    "REI": "reinvest", "WITHDRAWAL": "withdrawal", "INTEREST": "interest", "FEE": "fee"}
+PLAID_TYPES = {"TRANSFER": "transfer"}    # read so only on a row Plaid's export wrote (see the header)
+TAX_YEARS = {"current": " CURRENT YEAR", "prior": " PRIOR YEAR"}   # an IRA contribution's tax year (Plaid export)
 _ACTIVITY_TYPES = ACTIVITY_TYPES
 
 
@@ -68,7 +77,8 @@ def parse_positions(path: Path) -> Snapshot:
             if amount is None:
                 continue
             cash.append(CashRow(account=ref, amount=amount, currency=c.get("currency") or "USD"))
-    return Snapshot(as_of_date=fetched[:10], source=SOURCE, positions=positions, cash=cash, fetched_at=fetched)
+    return Snapshot(as_of_date=fetched[:10], source=data.get("source") or SOURCE, positions=positions, cash=cash,
+                    fetched_at=fetched)
 
 
 def parse_activity(path: Path) -> list[TransactionRow]:
@@ -92,17 +102,19 @@ def parse_activity(path: Path) -> list[TransactionRow]:
         if mark + (not fractional,) in seen:
             continue
         seen.add(mark + (fractional,))
+        source = a.get("source") or SOURCE
+        kind = PLAID_TYPES.get(raw_type) if source == "plaid" else None
         rows.append(TransactionRow(
             account=_account(label),
             trade_date=trade,
-            type=ACTIVITY_TYPES.get(raw_type, "other"),
+            type=kind or ACTIVITY_TYPES.get(raw_type, "other"),
             symbol=canonical(raw_symbol) or None,
             units=_nonzero(a.get("units")),
             price=_nonzero(a.get("price")),
             amount=_num(a.get("amount")),
             fee=_num(a.get("fee")),
-            description=raw_type,
-            source=SOURCE,
+            description=raw_type + (TAX_YEARS.get(a.get("taxYear"), "") if raw_type == "CONTRIBUTION" else ""),
+            source=source,
             settlement_date=settle,
         ))
     return rows

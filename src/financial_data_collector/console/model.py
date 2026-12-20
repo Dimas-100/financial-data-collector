@@ -9,6 +9,7 @@ from typing import Callable, Iterable, Mapping
 
 from .. import heartbeat as H
 from .. import readonly
+from ..collectors import market_history
 from ..config import Config
 from ..store import Store  # noqa: F401  (the read-only opener returns one; tests spy on it here)
 from ..sync import STALE_HOURS, STEPS
@@ -228,7 +229,9 @@ def _sources(cfg: Config, facts: Mapping, status: Mapping[str, Mapping]) -> list
     rows: list[SourceRow] = []
     ing = facts["ingested"]
     if cfg.inbox.is_dir():
-        waiting = [p for p in cfg.inbox.iterdir() if p.is_file() and not p.name.startswith(".")]  # .gitkeep is not a file to ingest
+        # what the ingest step will take: .gitkeep is not a file to ingest, and Shiller's file is the market step's
+        waiting = [p for p in cfg.inbox.iterdir() if p.is_file() and not p.name.startswith(".")
+                   and not market_history.is_shiller_file(p)]
         state = f"{_count(len(waiting), 'file')} waiting" if waiting else "empty"
     else:
         state = "missing"

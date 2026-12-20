@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as clock, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -30,6 +30,7 @@ SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")      # as SEC writes it
 PAUSE_SECONDS = 1.0                    # between companies asked of SEC
 YAHOO_LIMIT = 24                       # earnings dates asked of Yahoo: six years of quarters
+NEXT_DAYS = 120                        # the next scheduled report is kept when Yahoo dates it within this many days
 MATCH_DAYS = 6                         # an 8-K filed up to this many calendar days after Yahoo's date is the same
                                        # report: four business days is legal, so a Thursday release may be filed the
                                        # next Wednesday
@@ -124,7 +125,9 @@ def merge(symbol: str, sec: list[tuple[str, str]], yahoo: list[YahooEarning], st
 
     1. SEC events are the stored rows with an accession plus `sec`; an accession counts once (its new date wins), and
        of two on one day the first filed (lowest accession) stands for it.
-    2. Yahoo rows dated after `today` (New York) are left out: the next date is not history.
+    2. Of Yahoo's rows dated after `today` (New York) only the nearest within NEXT_DAYS is kept, with no reported EPS:
+       the next scheduled report, which readers show (a day ahead, an expected-earnings dot); the rest are not history.
+       A stored scheduled row Yahoo no longer lists (it moved the date) is dropped when Yahoo's list is not empty.
     3. Each SEC event, oldest first, takes the nearest unused Yahoo row it is near (see `_near`): its EPS, and its time
        of day only when they share the day. The candidates are the new Yahoo rows and the stored Yahoo-dated rows (a new
        row wins over a stored one of the same day), so a Yahoo-dated event is absorbed when its 8-K appears later. With
@@ -143,18 +146,26 @@ def merge(symbol: str, sec: list[tuple[str, str]], yahoo: list[YahooEarning], st
     candidates = {e.report_date: e for e in stored if e.date_source == "yahoo"}
     last = today.isoformat()
     fresh: dict[str, EarningsEvent] = {}
+    horizon = (today + timedelta(days=NEXT_DAYS)).isoformat()
+    ahead: list[EarningsEvent] = []
     for row in yahoo:
         event = _from_yahoo(symbol, row)
         if event.report_date <= last:
             fresh.setdefault(event.report_date, event)
+        elif event.report_date <= horizon:
+            ahead.append(event)
+    if ahead:
+        nxt = min(ahead, key=lambda e: e.report_date)
+        fresh.setdefault(nxt.report_date, replace(nxt, eps_reported=None, surprise_pct=None))
     candidates.update(fresh)
     listed = {_new_york(row.when).date().isoformat() for row in yahoo}
     cutoff = (today - timedelta(days=MATCH_DAYS)).isoformat()
 
     def moved(event: EarningsEvent) -> bool:
-        """A date Yahoo once gave for a report it now dates otherwise: never a report of its own."""
+        """A date Yahoo once gave for a report it now dates otherwise: never a report of its own (a past one once
+        no 8-K can still come for it; a scheduled one at once)."""
         return (bool(listed) and event.report_date not in listed and event.eps_reported is None
-                and event.report_date < cutoff)
+                and (event.report_date < cutoff or event.report_date > last))
 
     used: set[str] = set()
     out: list[EarningsEvent] = []

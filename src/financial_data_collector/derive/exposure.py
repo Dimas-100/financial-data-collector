@@ -8,7 +8,8 @@ dollar loss on that page is whatever is stored here.
   top_three      brokerage           percent of the brokerage in its three largest holdings, against the plan's
                                      three largest targets.
   sector_spread  brokerage           the share of the brokerage that would have to move to match the plan's
-                                     sector weights. The gap IS the line: zero is target.
+                                     sector weights, its holdings measured without the cash waiting to go in.
+                                     The gap IS the line: zero is target.
   stacked        fidelity_rolled_up  the largest single company across both accounts, direct and through funds.
   ai_capex       brokerage           MSFT + NVDA + AMZN + GOOGL, direct and through funds, against their
                                      combined plan target.
@@ -239,11 +240,12 @@ def _plan_top_three(plan: dict[str, float]) -> float | None:
 
 
 def _plan_note(plan: dict[str, float]) -> str:
-    """What to add when the plan's named targets do not add up to the whole book."""
+    """What to add when the plan's named targets add up to more than the whole book. A plan under 100 is allowed:
+    the rest is room not yet given a name, not a mistake."""
     total = sum(plan.values())
-    if not plan or abs(total - 100) <= 0.5:
+    if not plan or total <= 100.5:
         return ""
-    return f" The plan's {len(plan)} named targets add up to {total:g}%, not 100%."
+    return f" The plan's {len(plan)} named targets add up to {total:g}%, over 100%."
 
 
 def _top_three(book: Book | None, plan: dict[str, float], day: str | None, src: tuple[dict, ...]) -> ExposureRow:
@@ -289,8 +291,12 @@ def _by_sector(dollars: dict[str, float], funds: frozenset[str], sectors: Sector
 
 def _sector_spread(book: Book | None, plan: dict[str, float], sectors: Sectors, day: str | None,
                    src: tuple[dict, ...]) -> ExposureRow:
-    """Measure 2: half the sum of the absolute sector differences - the share of the brokerage that would have to
-    move to match the plan. The gap is the line, and zero is target.
+    """Measure 2: the plan's sector shortfall - the sum over sectors of max(0, planned - held%), the share of the
+    brokerage that would have to move into the sectors the plan wants more of. Zero is target.
+
+    The plan is measured as stated: a sector's planned share is its targets' sum as written, never rescaled to the
+    plan's total, so room the plan has not yet given a name counts against no sector. With a plan of exactly 100 this
+    is half the sum of the absolute differences, as it always was.
 
     Not a floor: both sides use the funds' COMPLETE published sector maps, and the dollars neither side can place
     sit in `unclassified` on both, where they count as the gap they are rather than vanishing."""
@@ -298,26 +304,32 @@ def _sector_spread(book: Book | None, plan: dict[str, float], sectors: Sectors, 
         why = "no brokerage holdings to measure" if book is None or book.invested <= 0 \
             else "no plan to measure against: the targets file names no brokerage targets"
         return _row("sector_spread", BROKERAGE, "pct", None, 0.0 if plan else None, why, day, src)
+    # Sectors are measured over what is invested: cash waiting to go in (the week's deposit in the core fund) is in
+    # no sector, and counting it as one read as the worst breach every week (2026-12-02: 42% "unclassified").
     actual, unplaced_held = _by_sector(book.held, book.funds, sectors)
-    if book.cash > 0:                       # uninvested cash is in no sector, and being off-plan is the point
-        actual[UNCLASSIFIED] = actual.get(UNCLASSIFIED, 0.0) + book.cash
     planned, unplaced_plan = _by_sector(plan, frozenset(sectors.funds), sectors)
-    a_total, p_total = sum(actual.values()), sum(planned.values())
+    a_total = sum(actual.values())
     worst, gap = None, 0.0
     for sector in set(actual) | set(planned):
-        diff = _pct(actual.get(sector, 0.0), a_total) - _pct(planned.get(sector, 0.0), p_total)
-        gap += abs(diff)
+        want = planned.get(sector, 0.0)
+        diff = _pct(actual.get(sector, 0.0), a_total) - want
+        gap += max(0.0, -diff)
         if worst is None or abs(diff) > abs(worst[1]):
             worst = (sector, diff)
     note = "The share of the brokerage that would have to move to match your plan's sectors; zero is on plan."
     if worst is not None:
         where, diff = worst
         note += (f" {where} is furthest from plan: {_pct(actual.get(where, 0.0), a_total):.1f}% held against "
-                 f"{_pct(planned.get(where, 0.0), p_total):.1f}% planned.")
+                 f"{planned.get(where, 0.0):.1f}% planned.")
     unplaced = sorted(set(unplaced_held) | set(unplaced_plan))
     if unplaced:
         note += f" {_listed(unplaced)}: no sector on record, counted as unclassified on both sides."
-    return _row("sector_spread", BROKERAGE, "pct", round(gap / 2, 4), 0.0, note + _plan_note(plan), day, src)
+    named = sum(plan.values())
+    if named < 99.5:
+        note += f" {100 - named:g}% of the plan is not yet assigned to a name and counts against no sector."
+    if book.cash >= 1:
+        note += f" ${book.cash:,.0f} waiting in cash is left out: it is in no sector."
+    return _row("sector_spread", BROKERAGE, "pct", round(gap, 4), 0.0, note + _plan_note(plan), day, src)
 
 
 def _stacked(book: Book | None, day: str | None, src: tuple[dict, ...]) -> ExposureRow:
@@ -431,10 +443,10 @@ def build_exposure(brokerage: Book | None, rolled_up: Book | None, plan: dict[st
 # ---------------------------------------------------------------- the lifecycle
 
 def plan_of(targets, account_key: str) -> dict[str, float]:
-    """The whole 13-name plan for the brokerage: every entry that sends money there, live or planned.
+    """The whole plan for the brokerage: every entry that sends money there, live or planned.
 
     `pct_of_brokerage` entries wherever they are filed, plus that account's own `pct_of_account` ones, plus the
-    `planned` names - the plan's lines need all thirteen, because the live rows alone sum to 59% and every line
+    `planned` names - the plan's lines need every named target, because the live rows alone sum to 59% and every line
     built on that denominator would be wrong. A ratio entry has no percentage and is left out. This is the ONLY
     place `planned` is read: it never reaches the weekly split, which would send real money to a name the owner
     deliberately withheld it from.

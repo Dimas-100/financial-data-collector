@@ -21,7 +21,7 @@ SHORT_MESSAGE = 70
 SHORT_LAST = 50
 STATE_STYLES = {"ok": "green", "present": "green", "empty": "dim", "off": "dim", "never": "dim",
                 "missing": "red", "missing folder": "red"}
-LETTERS = {"ok": ("o", "green"), "skipped": ("s", "yellow"), "error": ("e", "red"), "dry-run": ("d", "cyan"),
+LETTERS = {"ok": ("o", "green"), "warning": ("w", "dark_orange"), "skipped": ("s", "yellow"), "error": ("e", "red"), "dry-run": ("d", "cyan"),
            "": ("-", "dim")}
 LEGEND = "steps in order: " + " ".join(STEPS) + "; o ok, s skipped, e error, - not run"
 KIND_STYLES = {"idle": "bold green", "running": "bold cyan", "stale": "bold red", "queued": "bold yellow",

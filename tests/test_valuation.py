@@ -40,6 +40,28 @@ def test_point_in_time_selection():
     assert r2["p_fcf"] is None                                               # negative free cash flow
 
 
+def test_a_period_restated_late_never_replaces_a_newer_one():
+    late = dict(TTM1, available_from="2025-09-01", revenue=900.0)
+    prices = [("2025-08-01", 24.0, 0.0, 1.0), ("2025-09-02", 24.0, 0.0, 1.0)]
+    rows = _rows(V.build("AAPL", prices, [late, TTM2]))
+    assert [r["ttm_period_end"] for r in rows] == ["2025-06-30", "2025-06-30"]
+
+
+def test_a_share_count_is_on_the_basis_of_the_filing_it_was_read_from():
+    """A 10-for-1 split on 2025-06-10: the close falls from 100 to 10, the company is worth the same, and every row
+    must say so whichever side of the split its share count was filed on."""
+    prices = [("2025-05-01", 100.0, 0.0, 1.0), ("2025-06-10", 10.0, 0.0, 10.0), ("2025-08-01", 10.0, 0.0, 1.0)]
+    before = dict(TTM1, shares_filed="2025-05-01")                            # read from the filing of the time
+    restated = dict(TTM1, shares_outstanding=500.0, shares_filed="2026-05-01")     # from next year's, already split
+    for first in (before, restated):
+        after = dict(TTM2, period_end="2025-05-31", shares_diluted=500.0, shares_filed="2025-08-01")
+        rows = _rows(V.build("X", prices, [first, after]))
+        assert [r["market_cap"] for r in rows] == [5000.0, 5000.0, 5000.0]
+        assert [round(r["pe"], 6) for r in rows[:2]] == [50.0, 50.0]
+    (r, *_) = _rows(V.build("X", prices, [restated]))
+    assert (r["shares"], r["eps_ttm"], r["pe"]) == (50.0, 2.0, 50.0)          # eps as net income over the shares
+
+
 def test_null_rules():
     ttm = dict(TTM1, revenue=0.0, eps_diluted=-1.0, fcf=0.0)
     (r,) = _rows(V.build("X", [("2025-05-01", 10.0, 0.0, 1.0)], [ttm]))

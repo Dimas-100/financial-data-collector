@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .store import Store, today
-from .symbols import canonical, is_money_market
+from .symbols import canonical, is_money_market, ticker_stem
 
 # A symbol with no CIK, no position and no bars from any provider for this many runs in a row is parked:
 # left out of the universe until a position for it shows up.
@@ -29,13 +29,64 @@ def _scan_promoted(content_dir: Path, promote_count: int) -> set[str]:
     return {canonical(t) for t, v in history.items() if (v or {}).get("count", 0) >= promote_count}
 
 
+_JOURNAL_TICKER = re.compile(r"[A-Z][A-Z0-9.]*")
+
+
+def _journal_tickers(content_dir: Path) -> set[str]:
+    """The ticker of every line of journal/picks.jsonl that is a JSON object with a string ticker (canonicalised; a
+    passed name keeps its prices, and so does a line typed wrong elsewhere). A file that cannot be read gives none."""
+    p = content_dir / "journal" / "picks.jsonl"
+    if not p.is_file():
+        return set()
+    try:
+        text = p.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    found: set[str] = set()
+    for raw in text.splitlines():
+        try:
+            line = json.loads(raw) if raw.strip() else None
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(line, dict) and isinstance(line.get("ticker"), str):
+            sym = canonical(line["ticker"])
+            if _JOURNAL_TICKER.fullmatch(sym):
+                found.add(sym)
+    return found
+
+
+def _notebook_tickers(content_dir: Path) -> set[str]:
+    """The ticker of every file in research/notebook/: the file's stem (`BRK.B.json` is BRK.B). The name is the point,
+    not the content, so a file that is not valid JSON still names its ticker; a name that is no ticker
+    (`symbols.ticker_stem`: upper case only) and anything that is not a file is left out."""
+    folder = content_dir / "research" / "notebook"
+    try:
+        files = sorted(folder.glob("*.json"))
+    except OSError:
+        return set()
+    found: set[str] = set()
+    for p in files:
+        try:
+            if not p.is_file():
+                continue
+        except OSError:
+            continue
+        sym = ticker_stem(p.stem)
+        if sym:
+            found.add(sym)
+    return found
+
+
 def read_investing_tickers(content_dir: Path | None, promote_count: int = INVESTING_PROMOTE_COUNT) -> list[str]:
     """Tickers the investing project researches: theses/ + watchlist/ frontmatter, basket.txt,
-    and scan names promoted in data/scan-history.json (mirrors investing's _basket.basket_tickers)."""
+    scan names promoted in data/scan-history.json (mirrors investing's _basket.basket_tickers), and every ticker of
+    the picks journal (journal/picks.jsonl), so a name he passed on is still priced for its outcome, and every name
+    with a file in research/notebook/ (the research room's notebook: its filings are collected too)."""
     if not content_dir or not Path(content_dir).is_dir():
         return []
     content_dir = Path(content_dir)
-    found: set[str] = _scan_promoted(content_dir, promote_count)
+    found: set[str] = (_scan_promoted(content_dir, promote_count) | _journal_tickers(content_dir)
+                       | _notebook_tickers(content_dir))
     for sub in ("theses", "watchlist"):
         folder = content_dir / sub
         if not folder.is_dir():

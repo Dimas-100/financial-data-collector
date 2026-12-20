@@ -44,6 +44,17 @@ figure_warn = 0.15                 # a figure (EPS, market cap, revenue, free ca
 figure_hold = 0.40                 # ... by more than this: hold that figure
 close_warn_days = 2                # the newest final close is this many trading days old: warn
 close_hold_days = 5                # ... this many: hold the symbol's values
+repeat_min = 1000000               # repeats: an annual income or cash-flow line the same to the dollar, this big or bigger,
+repeat_years = 3                   # ... in this many consecutive years or more is held (never dividends_paid or balances)
+scale_factor = 500                 # scale: an annual line this many times smaller or larger than both its neighbors is held,
+scale_neighbors = 3                # ... when the neighbors are within this many times of each other (never a zero)
+arithmetic_tolerance = 0.01        # arithmetic: held and candidate names, newest 10 years: gross profit against revenue less
+                                   # ... cost of revenue, total assets against liabilities plus equity, this far apart warns
+annual_warn = 0.02                 # annual: held and candidate names: the newest annual revenue, net income and operating
+                                   # ... cash flow this far from Yahoo's warns (never holds; another currency is a note)
+# [check.coverage_skip]            # coverage: core line items a company never reports, by symbol, so they do not warn
+# XYZ = ["capex"]                  # ... (banks, insurers and real estate, SIC 6000-6799, are spared gross_profit and
+                                   # ... operating_income without a line here); an item that is not a line item is an error
 
 [engine]                           # the valuation engine (fdc sync's engine step: no network, no AI); these are the defaults
 history_years = 5                  # a score's percentile is against this many years of the symbol's own daily history
@@ -77,3 +88,22 @@ max_wait_weeks = 4                 # held-back money that has waited this many w
 
 [share_classes]                    # per-share figures a company states for one class only (SEC facts carry no class split)
 # "XYZ.B" = { per = "XYZ.A", ratio = 1500 }   # ratio = how many XYZ.B make one XYZ.A; EPS is divided, shares multiplied
+
+[scoreboard]                       # owner-only, both: nothing is scored against a benchmark until they are set
+# go_live = "YYYY-MM-DD"
+# benchmark = "SPY"
+
+[news]                             # the news log (fdc sync's engine step): filings and headlines of the tracked names, kept
+# Tier 1 outlets, by name, in any case; every other outlet is Tier 2. A company's own 8-Ks are Primary, and so are its
+# releases on a press-release wire (Business Wire, PR Newswire, GlobeNewswire) or SEC's site, whatever this list says.
+# The headline feed names an outlet by its web address: for these ten it is read as the outlet (reuters.com is
+# Reuters), and an address may be listed too ("example.org"). These are the defaults.
+tier1 = ["Reuters", "Bloomberg", "The Wall Street Journal", "Financial Times", "Associated Press", "CNBC", "Barron's", "MarketWatch", "The New York Times", "Axios"]
+
+[workbook]                         # one Excel workbook per name (<SYMBOL>.xlsx), rebuilt by fdc sync's last step; never read back
+enabled = true
+# dir = "D:/somewhere/workbooks"   # where they go; the default is %LOCALAPPDATA%/financial-data-collector/workbooks, outside every repo
+
+[filings]                          # SEC periodic reports (10-K, 10-Q, 20-F, 40-F, HTML 6-K) as filed, saved once each by fdc sync's filings step
+enabled = true
+# dir = "D:/somewhere/filings"     # where the documents go; the default is %LOCALAPPDATA%/financial-data-collector/filings, outside every repo

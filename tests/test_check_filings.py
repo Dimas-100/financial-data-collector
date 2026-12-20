@@ -237,3 +237,28 @@ def test_a_garbled_cik_with_a_real_looking_filing_is_an_info_finding_not_a_stop(
     found, _ = _run(store, cfg, {"not-a-cik": SAMPLE, CIK: SAMPLE})
     by = {f.symbol: f for f in found}
     assert by["AAAA"].severity == "info" and by["SMPL"].severity == "hold"
+
+
+def test_a_filing_whose_period_the_companys_own_reports_give_is_caught_up():
+    recent = {"form": ["20-F", "10-Q"], "accessionNumber": [A + "1", A + "2"], "filingDate": ["2026-04-16", "2026-08-01"],
+              "isXBRL": [1, 1], "reportDate": ["2025-12-31", "2026-06-30"]}
+    today = date(2026, 10, 29)
+    assert filings.missing(recent, set(), today, reported={"2025-12-31"}) == [("10-Q", A + "2", "2026-08-01")]
+    assert len(filings.missing(recent, set(), today)) == 2
+    del recent["reportDate"]                                    # no period listed: the accession alone decides
+    assert len(filings.missing(recent, set(), today, reported={"2025-12-31"})) == 2
+
+
+def test_a_company_read_from_its_own_reports_is_not_held_for_a_filing_whose_year_they_give(store, cfg):
+    _company(store)
+    answer = {"filings": {"recent": {"form": ["20-F"], "accessionNumber": ["0000999001-26-000050"],
+                                     "filingDate": ["2026-04-16"], "isXBRL": [1], "reportDate": ["2025-12-31"]}}}
+    assert [f.severity for f in _run(store, cfg, {CIK: answer})[0]] == ["hold"]
+    balance = Fact("report", "cash", "TWD", "", "2025-12-31", 5.0, 2025, "FY", "6-K", "2026-02-12", "0000999001-26-000024")
+    store.write_report(CIK, "0000999001-26-000024", "6-K", "2026-02-12", "a.htm", [balance], None, 1, NOW)
+    assert store.check_report_periods(CIK) == set()             # a balance alone is no statement of the year
+    assert [f.severity for f in _run(store, cfg, {CIK: answer})[0]] == ["hold"]
+    year = Fact("report", "revenue", "TWD", "2025-01-01", "2025-12-31", 9.0, 2025, "FY", "6-K", "2026-02-12",
+                "0000999001-26-000024")
+    store.write_report(CIK, "0000999001-26-000024", "6-K", "2026-02-12", "a.htm", [balance, year], None, 1, NOW)
+    assert _run(store, cfg, {CIK: answer})[0] == []

@@ -69,6 +69,7 @@ def _ranked(metric: str, value: float) -> bool:
 NO_DEBT_OR_CASH = "no debt or cash figure in its filings"
 NO_OPERATING_INCOME = "operating income not positive"
 NO_MARKET_CAP = "no market cap"
+NO_FCF = "no free cash flow figure"
 
 
 def percentile(history: list[float], value: float) -> float:
@@ -133,6 +134,10 @@ def _value(metric: str, row: dict, ttm: dict[str, dict]) -> float | None:
 
 
 def _why_none(metric: str, row: dict, ttm: dict[str, dict]) -> str:
+    if metric == "p_fcf":                 # `_ratio` needs a positive denominator: not positive is the only cause left
+        if row.get("fcf_ttm") is None:
+            return NO_FCF
+        return NO_MARKET_CAP if row.get("market_cap") is None else NOT_COMPUTED[metric]
     if metric != "ev_ebit":
         return NOT_COMPUTED[metric]
     t = _ttm_of(row, ttm)
@@ -162,6 +167,16 @@ def _label(metric: str) -> str:
     return f"valuation_daily {metric}"
 
 
+def measured(metric: str, rows: list[dict], ttm: dict[str, dict], day: str, s: EngineSettings
+             ) -> list[tuple[str, float]]:
+    """(date, value) of `metric` on each of the last `history_years` of `rows` (ascending, none after `day`) that has
+    one: the days its percentile is ranked on."""
+    start = _years_before(day, s.history_years)
+    return [(r["date"], v) for r in rows
+            if r["date"] >= start and r["status"] == "ok" and (v := _value(metric, r, ttm)) is not None
+            and _ranked(metric, v)]
+
+
 def history_scores(symbol: str, day: str, rows: list[dict], ttm: dict[str, dict], filing: dict | None, cik: str,
                    s: EngineSettings, *, bar: tuple | None = None, holds: list[dict] | tuple = ()) -> list[ScoreRow]:
     """The five history rows of a company on `day`, in HISTORY_METRICS order.
@@ -179,7 +194,6 @@ def history_scores(symbol: str, day: str, rows: list[dict], ttm: dict[str, dict]
     if filing is not None and newest is not None and newest.get("ttm_period_end"):
         base.append(sources.filing(cik, filing["form"], filing["accn"], filing["filed"], newest["ttm_period_end"]))
     holds_by_id = {h["id"]: h for h in holds}
-    start = _years_before(day, s.history_years)
 
     def row(metric: str, value=None, pct=None, status="unsupported", reason=None, extra=()) -> ScoreRow:
         return ScoreRow(symbol, day, metric, value, pct, band(metric, pct, s), status, reason, INPUTS[metric],
@@ -203,9 +217,7 @@ def history_scores(symbol: str, day: str, rows: list[dict], ttm: dict[str, dict]
         if not _ranked(metric, value):
             out.append(row(metric, reason=NO_DIVIDEND))
             continue
-        history = [(r["date"], v) for r in rows
-                   if r["date"] >= start and r["status"] == "ok" and (v := _value(metric, r, ttm)) is not None
-                   and _ranked(metric, v)]
+        history = measured(metric, rows, ttm, day, s)
         first = history[0][0]
         span = f"{first}..{day} ({len(history)} days)"
         derived = sources.derived(_label(metric), span, day)
@@ -415,7 +427,7 @@ def fundamental_scores(symbol: str, day: str, newest: dict | None, ttm: dict[str
                                                 sources.derived("method", IMPLIED_METHOD))
         mc, fcf = newest.get("market_cap"), newest.get("fcf_ttm")
         if mc is None or fcf is None:
-            out.append(held_or("implied_growth", NO_MARKET_CAP if mc is None else "no free cash flow figure", src))
+            out.append(held_or("implied_growth", NO_MARKET_CAP if mc is None else NO_FCF, src))
         elif fcf <= 0:
             out.append(row("implied_growth", reason=NOT_COMPUTED["p_fcf"], src=src))
         elif mc <= 0:

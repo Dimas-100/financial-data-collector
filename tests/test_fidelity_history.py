@@ -1,3 +1,4 @@
+import json
 import shutil
 from pathlib import Path
 
@@ -131,3 +132,11 @@ def test_a_share_distribution_moves_shares_not_cash(fixtures: Path, tmp_path: Pa
     row = [r for r in fh.parse(dst) if r.trade_date == "2026-01-23"][0]
     assert (row.type, row.symbol, row.units, row.amount) == ("other", "KO", 3.0, None)
     assert [r.type for r in fh.parse(dst) if r.trade_date == "2026-01-15"] == ["withdrawal"]  # cash leaving still is
+
+
+def test_classify_action_matches_the_shared_fixture(fixtures: Path):
+    """The finance repo's Plaid export keeps its port of classify_action in step by reading this same file."""
+    cases = json.loads((fixtures / "fidelity_actions.json").read_text())
+    assert len(cases) >= 20
+    for c in cases:
+        assert fh.classify_action(c["action"], c["units"]) == c["kind"], c["action"]

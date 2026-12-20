@@ -48,12 +48,13 @@ def _parse(series_id: str, data: object) -> list[MacroObservation]:
     return out
 
 
-def collect_macro(api_key: str, fetch: FredFetch, start: str) -> list[MacroObservation]:
-    """Every series from `start`. `fetch(url) -> dict` is the parsed JSON. A series that fails does not stop the
-    others: after all are tried, any failure raises MacroError (key scrubbed) carrying what did arrive."""
+def collect_series(api_key: str, fetch: FredFetch, starts: dict[str, str]) -> list[MacroObservation]:
+    """Each series named in `starts`, in its order, from its own start. `fetch(url) -> dict` is the parsed JSON.
+    A series that fails does not stop the others: after all are tried, any failure raises MacroError carrying what
+    did arrive. This is the one place a FRED answer becomes a message, so the one place the key is scrubbed."""
     got: list[MacroObservation] = []
     failed: list[str] = []
-    for series_id in SERIES:
+    for series_id, start in starts.items():
         try:
             got.extend(_parse(series_id, fetch(FRED_URL.format(id=series_id, key=api_key, start=start))))
         except Exception as e:
@@ -61,3 +62,8 @@ def collect_macro(api_key: str, fetch: FredFetch, start: str) -> list[MacroObser
     if failed:
         raise MacroError("failed: " + "; ".join(failed), got) from None
     return got
+
+
+def collect_macro(api_key: str, fetch: FredFetch, start: str) -> list[MacroObservation]:
+    """Every series in SERIES from `start`; failures as collect_series reports them."""
+    return collect_series(api_key, fetch, {series_id: start for series_id in SERIES})
