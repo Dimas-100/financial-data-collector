@@ -1,0 +1,21 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  # Branch protection requires this job by name: renaming it blocks every merge
+  # until the rule is updated, and an `if:` would let a skipped run count as passed.
+  checks:
+    runs-on: windows-latest   # one workbook test only runs on Windows
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      # pytest-xdist runs the same tests on every core, to keep the wait short.
+      - run: python -m pip install -e ".[dev]" pytest-xdist
+      - run: python -m pytest -rs -n auto
