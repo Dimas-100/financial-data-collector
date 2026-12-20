@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import shutil
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .adapters import fidelity_history, fidelity_positions, snaptrade
 from .adapters.base import read_text_lines, sha256_file
+from .collectors import market_history
 from .config import Config
 from .derive.sources import safe_link
 from .models import Headline
@@ -86,6 +87,8 @@ def ingest_inbox(store: Store, cfg: Config) -> IngestSummary:
         summary.messages.append(f"inbox {cfg.inbox} does not exist")
         return summary
     for path in sorted(p for p in cfg.inbox.iterdir() if p.is_file() and not p.name.startswith(".")):
+        if market_history.is_shiller_file(path):
+            continue    # Shiller's file is the market step's to read and move
         summary.add(ingest_file(store, path, move_to=cfg.processed_dir))
     return summary
 
@@ -114,6 +117,47 @@ def ingest_snaptrade(store: Store, cfg: Config) -> IngestSummary:
             store.record_file(sha, str(activity), "snaptrade_activity", rows)
             summary.add(IngestResult(str(activity), "snaptrade_activity", rows=rows))
     return summary
+
+
+STALE_SESSIONS = 2     # an export this many closes behind is said as a warning (one is the normal morning export)
+
+
+def export_age(fetched_at: str, now: datetime) -> int:
+    """How many NYSE closes (16:15 New York, `models.is_final`'s rule) came after the export was fetched and before
+    `now`: a morning export is 0 that day until the close, then 1. A fetch time that doesn't read counts as 0."""
+    from .check.calendar import trading_days
+    from .models import _FINAL_AFTER, _NEW_YORK
+    try:
+        fetched = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    f, n = fetched.astimezone(_NEW_YORK), now.astimezone(_NEW_YORK)
+    count = 0
+    for d in trading_days(f.date(), n.date()):
+        close = datetime.combine(d, _FINAL_AFTER, tzinfo=_NEW_YORK)
+        if f < close <= n:
+            count += 1
+    return count
+
+
+def export_freshness(fetched_at: str | None, now: datetime) -> tuple[str, bool]:
+    """(the line the ingest step adds, whether it is a warning) for the newest Fidelity export's fetch time."""
+    if not fetched_at:
+        return "", False
+    from .models import _NEW_YORK
+    try:
+        when = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+    except ValueError:
+        return f"Fidelity export fetch time unreadable ({fetched_at!r})", True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    line = f"Fidelity export fetched {when.astimezone(_NEW_YORK):%Y-%m-%d %H:%M} New York"
+    age = export_age(fetched_at, now)
+    if age >= STALE_SESSIONS:
+        return f"{line}, {age} sessions behind", True
+    return line, False
 
 
 def news_feed(cfg: Config) -> Path | None:

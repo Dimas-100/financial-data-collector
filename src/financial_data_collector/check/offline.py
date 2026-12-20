@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from . import CHECKS, CheckContext, Finding
 from . import calendar as nyse
+from .basis import traded
 
 NEW_YORK = ZoneInfo("America/New_York")
 NO_COMPANY_RATIOS = ("etf", "mutual_fund", "money_market", "crypto", "fund", "foreign_filer")
@@ -68,8 +69,10 @@ def fresh(ctx: CheckContext) -> list[Finding]:
 
 def impossible(ctx: CheckContext) -> list[Finding]:
     """Values that cannot be right: a company ratio on something that is not a company, negative shares, or a
-    one-day move in the close of more than `max_daily_move` that no split explains. Reasons that fall on the same
-    symbol and day become one finding."""
+    one-day move in the close of more than `max_daily_move` that no split explains. The move is judged on the closes
+    as traded (`basis.traded`): a yfinance close fetched after a later split is stated split-adjusted, so beside a
+    close fetched before it, it steps by the split factor on a day with no split. When a close was restated so, the
+    stored ones are in the evidence too. Reasons that fall on the same symbol and day become one finding."""
     reasons: dict[tuple[str, str], dict] = {}
 
     def add(symbol: str, day: str, date_to: str | None, message: str, evidence: dict) -> None:
@@ -88,15 +91,21 @@ def impossible(ctx: CheckContext) -> list[Finding]:
             add(r["symbol"], r["date"], None, f"shares are negative ({_num(r['shares'])})", {"shares": r["shares"]})
     limit = ctx.cfg.check.max_daily_move
     for symbol in _covered(ctx):
-        bars = ctx.store.check_final_bars(symbol, LOOKBACK_BARS)
-        for (d0, c0, _), (d1, c1, split) in zip(bars, bars[1:]):
+        stored = ctx.store.check_final_bars(symbol, LOOKBACK_BARS)
+        bars = traded(stored, ctx.store.check_splits(symbol))  # a yfinance close fetched after a split, as traded
+        for i in range(1, len(bars)):
+            (d0, c0, *_), (d1, c1, split, *_) = bars[i - 1], bars[i]
             if split != 1 or not c0 > 0:
                 continue                                        # a split day moves the close for a reason
             move = c1 / c0 - 1
             if abs(move) > limit:
+                evidence = {"move": round(move, 6), "from_date": d0, "from_close": c0, "to_date": d1, "to_close": c1}
+                restated = {k: was for k, now, was in (("from_stored_close", c0, stored[i - 1][1]),
+                                                       ("to_stored_close", c1, stored[i][1])) if now != was}
                 add(symbol, d1, d1, f"close moved {move:+.0%} in one day, {_num(c0)} on {d0} to {_num(c1)} on {d1}, "
-                    f"with no split", {"move": round(move, 6), "from_date": d0, "from_close": c0,
-                                       "to_date": d1, "to_close": c1})
+                    f"with no split" + (" (as traded; a close fetched after a later split is stored split-adjusted)"
+                                        if restated else ""),
+                    evidence | restated)
     return [Finding("impossible", symbol, "*", day, got["date_to"], "hold", "; ".join(got["messages"]), got["evidence"])
             for (symbol, day), got in sorted(reasons.items())]
 

@@ -6,7 +6,8 @@ rule and the crash definitions, so a figure on the page and a meter on the panel
 What each dimension is (the design, claude-os docs/superpowers/specs/2026-11-08-mr-buffett-page-design.md):
   asset    stocks / bonds / cash. Bonds are the Treasury ballast (`exposure.TREASURY_FUNDS`), cash the accounts' cash.
   sector   every sector, rolled up (no plan line: the plan sets sector weights for the brokerage only), and the
-           brokerage's sectors with the plan's weight as `line_pct`. Complete: the funds' published maps are whole.
+           brokerage's sectors with the plan's weight as `line_pct` (its uninvested cash a `cash` row of its own, no
+           line). Complete: the funds' published maps are whole.
   country  United States / International, of the STOCK dollars only (bonds and cash have no country here).
   company  the largest companies by dollars held directly plus through the funds' top holdings: FLOORS, carrying the
            measured coverage, because a top-ten holdings cache sees only part of each fund.
@@ -26,6 +27,7 @@ from .exposure import (_COMPLETE, BROKERAGE, CRASHES, ROLLED_UP, TREASURY_FUNDS,
 # 2022: S&P 500 4796.56 on 2022-01-03 to 3577.03 on 2022-10-12, -25.43% by closing level (the same tables 0024 cites).
 CRASHES_ALL: tuple[tuple[str, float], ...] = CRASHES + (("2022", 0.2543),)
 TOP_COMPANIES = 12
+CASH = "cash"           # the brokerage's uninvested cash in its sector rows: a bucket of its own, no plan line
 US = "United States"
 INTERNATIONAL = "International"
 # Used ONLY where neither the warehouse nor the classifications feed knows a company's country, like
@@ -74,21 +76,25 @@ def _asset(book: Book, day, src) -> list[BreakdownRow]:
 def _sectors(book: Book, base: str, sectors: Sectors, plan: dict[str, float] | None, day, src) -> list[BreakdownRow]:
     held = _stocks(book) if base == ROLLED_UP else dict(book.held)
     actual, _ = _by_sector(held, book.funds, sectors)
-    if base == BROKERAGE and book.cash > 0:
-        actual[UNCLASSIFIED] = actual.get(UNCLASSIFIED, 0.0) + book.cash
+    # the brokerage's uninvested cash is its own bucket with no plan line, never `UNCLASSIFIED`: that is only names
+    # with no sector on record (an industry lens must never read cash as the account's largest industry)
+    cash = book.cash if base == BROKERAGE and book.cash > 0 else 0.0
     planned: dict[str, float] = {}
     if plan:
         by_plan, _ = _by_sector(plan, frozenset(sectors.funds), sectors)
-        whole = sum(by_plan.values())
-        planned = {k: _pct(v, whole) for k, v in by_plan.items()} if whole > 0 else {}
+        planned = dict(by_plan)             # the targets as stated: a plan under 100 leaves room unassigned
     note = ("Your stocks across both accounts by sector, funds split by their published sector maps; bonds and cash "
             "are in no sector. No line in your plan: it sets sector weights for the brokerage only."
             if base == ROLLED_UP else
-            "The brokerage by sector against your plan's weights, funds split by their published sector maps.")
+            "The brokerage by sector against your plan's weights, funds split by their published sector maps; its "
+            "uninvested cash is its own row, with no plan line.")
     names = sorted(set(actual) | set(planned))
-    return [_row("sector", base, name, actual.get(name, 0.0), _pct(actual.get(name, 0.0), book.total), day, src,
+    rows = [_row("sector", base, name, actual.get(name, 0.0), _pct(actual.get(name, 0.0), book.total), day, src,
                  line=planned.get(name, 0.0) if base == BROKERAGE and plan else None, note=note)
             for name in names]
+    if cash:
+        rows.append(_row("sector", base, CASH, cash, _pct(cash, book.total), day, src, note=note))
+    return rows
 
 
 def _country(book: Book, countries: Countries, day, src) -> list[BreakdownRow]:

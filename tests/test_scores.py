@@ -254,7 +254,7 @@ def test_view_a_statements_star_hold_after_the_build_blanks_history_rows_not_pri
 
 
 STALE_NOW = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)   # a Friday: 10-30, 11-02 .. 11-05 missed since END
-PRICE_SHAPE = ("off_high_52w", "vs_200d", "week_vs_market", "week_vs_sector")
+PRICE_SHAPE = ("off_high_52w", "vs_200d", "week_vs_market", "week_vs_sector", "volatility_2y")
 
 
 def _stopped_feed_holds(store, cfg) -> list:
@@ -343,6 +343,17 @@ def test_negative_earnings_is_unsupported_and_says_why(store, cfg):
     for m, why in want.items():
         assert (rows[m]["status"], rows[m]["status_reason"], rows[m]["value"], rows[m]["band"]) == \
                ("unsupported", why, None, None)
+
+
+def test_p_fcf_without_a_free_cash_flow_figure_says_so(store, cfg):
+    _company(store, row=lambda i, d: {"p_fcf": None, "fcf_ttm": None} if i == 1299 else None)
+    r = _run(store, cfg)["p_fcf"]
+    assert (r["status"], r["status_reason"]) == ("unsupported", "no free cash flow figure")
+
+
+def test_p_fcf_with_negative_free_cash_flow_says_not_positive(store, cfg):
+    _company(store, row=lambda i, d: {"p_fcf": None, "fcf_ttm": -5.0} if i == 1299 else None)
+    assert _run(store, cfg)["p_fcf"]["status_reason"] == "free cash flow not positive"
 
 
 def test_a_stale_row_is_unsupported_with_its_reason(store, cfg):

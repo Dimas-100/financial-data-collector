@@ -381,3 +381,105 @@ def test_collect_sec_asks_for_the_fund_list_only_when_a_symbol_needs_it(project,
     fetch = _fund_list_fetcher(fixtures)
     sec_facts.collect_sec(store, cfg, fetch=fetch, now=NOW, rebuild=lambda f, r: [], sleep=lambda s: None)
     assert sec_cik.FUND_TICKERS_URL not in fetch.calls
+
+
+# ---- a depositary receipt is a company's share, never a fund ----------------------------------------------------
+
+def _receipt_fetcher(fixtures: Path, body: bytes | None):
+    tickers = json.dumps({"0": {"cik_str": 9, "ticker": "TSM", "title": "Sample Foundry Co Ltd"}}).encode()
+
+    def fetch(url, headers):
+        if url == sec_cik.CIK_URL:
+            return tickers
+        if url == sec_facts.FACTS_URL.format(cik="0000000009") and body is not None:
+            return body
+        raise HttpError(404, url)
+
+    return fetch
+
+
+@pytest.mark.parametrize("description", ["Sample Foundry Co - ADR", "Sample Litho NV - New York Shares",
+                                         "Sample Pharma plc American Depositary Shares", "SAMPLE MINING SA ADS"])
+def test_names_a_depositary_receipt(description):
+    assert sec_facts.names_a_depositary_receipt(description)
+
+
+@pytest.mark.parametrize("description", [None, "", "Sample Dow Industrial Average ETF Trust", "Sample Corp",
+                                         "Sample Bradr Holdings", "Sample Index Fund Admiral Shares"])
+def test_names_no_depositary_receipt(description):
+    assert not sec_facts.names_a_depositary_receipt(description)
+
+
+def test_a_depositary_receipt_sec_has_no_facts_for_is_a_foreign_filer_not_an_etf(project, fixtures: Path):
+    cfg, store = project
+    store.upsert_security("TSM", description="Sample Foundry Co - ADR", first_seen="2026-01-01")
+    results = sec_facts.collect_sec(store, cfg, fetch=_receipt_fetcher(fixtures, None), now=NOW,
+                                    rebuild=lambda f, r: [], sleep=lambda s: None)
+    assert store.query("SELECT asset_type FROM securities WHERE symbol='TSM'")[0][0] == "foreign_filer"
+    assert "foreign_filer" in {r.symbol: r.message for r in results}["TSM"]
+
+
+def test_a_depositary_receipt_with_no_operating_facts_is_a_foreign_filer_not_an_etf(project, fixtures: Path):
+    cfg, store = project
+    store.upsert_security("TSM", description="Sample Foundry Co - ADR", first_seen="2026-01-01")
+    dei_only = json.dumps({"cik": 9, "facts": {"dei": {"EntityCommonStockSharesOutstanding": {"units": {
+        "shares": [{"end": "2025-12-31", "val": 1, "accn": "x", "fy": 2025, "fp": "FY", "form": "10-K",
+                    "filed": "2026-01-01"}]}}}}}).encode()
+    sec_facts.collect_sec(store, cfg, fetch=_receipt_fetcher(fixtures, dei_only), now=NOW, rebuild=lambda f, r: [],
+                          sleep=lambda s: None)
+    assert store.query("SELECT asset_type FROM securities WHERE symbol='TSM'")[0][0] == "foreign_filer"
+
+
+def test_migration_0059_has_the_sec_step_classify_its_old_etf_verdicts_again(tmp_path: Path, fixtures: Path):
+    # TSM was typed etf on its first sync by a rule that looked for us-gaap facts only; an etf is never fetched
+    # again, so the verdict stood after classify_filer learned IFRS. 0059 re-opens every etf the SEC step reached
+    # from a CIK (a benchmark, a [classify] type and a fund found on SEC's fund list have none of their own).
+    import shutil
+    import sqlite3
+
+    from financial_data_collector import migrate
+
+    C.init_project(tmp_path)
+    (tmp_path / ".env").write_text("SEC_USER_AGENT=Sample Person s@example.com\n")
+    cfg = C.load_config(tmp_path)
+    old = tmp_path / "old_migrations"
+    old.mkdir()
+    for p in migrate.MIGRATIONS_DIR.glob("*.sql"):
+        if int(p.name[:4]) <= 58:
+            shutil.copy(p, old / p.name)
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(cfg.db_path)
+    migrate.apply_migrations(conn, old)
+    rows = [("TSM", "Sample Foundry Co - ADR", "etf", "0000000009", "2025-09-25T17:09:35Z", 0),
+            ("DIA", "Sample Industrial Average ETF Trust", "etf", "0000000010", "2025-09-27T00:05:59Z", 0),
+            ("SPY", None, "etf", "0000000011", None, 1),                      # a benchmark keeps its type
+            ("VTI", None, "etf", None, None, 0),                              # no CIK: typed by the fund list
+            ("FBTC", "Sample Bitcoin Fund", "fund", "0000000012", "2025-10-31T13:41:01Z", 0)]
+    conn.executemany("INSERT INTO securities (symbol, description, asset_type, cik, last_sec_fetch, benchmark, "
+                     "first_seen) VALUES (?, ?, ?, ?, ?, ?, '2025-09-25')", rows)
+    conn.commit()
+    assert 59 in migrate.apply_migrations(conn, migrate.MIGRATIONS_DIR)
+    got = {s: (t, f) for s, t, f in conn.execute("SELECT symbol, asset_type, last_sec_fetch FROM securities")}
+    conn.close()
+    assert got["TSM"] == ("unknown", None) and got["DIA"] == ("unknown", None)
+    assert got["SPY"] == ("etf", None) and got["VTI"] == ("etf", None)
+    assert got["FBTC"] == ("fund", "2025-10-31T13:41:01Z")
+
+    tickers = json.dumps({"0": {"cik_str": 9, "ticker": "TSM", "title": "Sample Foundry Co Ltd"},
+                          "1": {"cik_str": 10, "ticker": "DIA", "title": "Sample Industrial Average ETF Trust"}})
+
+    def fetch(url, headers):
+        if url == sec_cik.CIK_URL:
+            return tickers.encode()
+        if url == sec_facts.FACTS_URL.format(cik="0000000009"):
+            return (fixtures / "sec" / "companyfacts_IFRS.json").read_bytes()
+        raise HttpError(404, url)
+
+    store = Store.open(cfg.db_path)
+    try:
+        sec_facts.collect_sec(store, cfg, fetch=fetch, now=NOW, rebuild=lambda f, r: [], sleep=lambda s: None)
+        types = dict(store.query("SELECT symbol, asset_type FROM securities"))
+    finally:
+        store.close()
+    assert types["TSM"] == "foreign_filer"          # a company: a stock to every reader, its filings tracked
+    assert types["DIA"] == "etf"                    # SEC still has no company facts for the trust

@@ -178,7 +178,8 @@ def test_split_positions(store: Store):
     rows = store.split_positions()
     assert [(r["account"], r["as_of_date"], r["symbol"], r["market_value"]) for r in rows] == \
            [("Sample Brokerage", "2026-10-30", "VOO", 1000.0)]
-    assert set(rows[0]) == {"account", "as_of_date", "symbol", "market_value", "asset_type"}
+    assert set(rows[0]) == {"account", "as_of_date", "symbol", "market_value", "asset_type", "quantity"}
+    assert rows[0]["quantity"] == 2.0
 
 
 def test_split_scores_come_from_the_view(store: Store):
@@ -239,7 +240,8 @@ def _cfg(tmp_path: Path, doc=TARGETS_DOC, **kw):
         targets.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
     settings = dict(targets=targets, accounts={"brokerage": "Sample Brokerage", "roth": "Sample Roth"})
     settings.update(kw)
-    return dataclasses.replace(cfg, allocation=AllocationSettings(**settings))
+    # No investing folder unless a test names one: the default one sits beside tmp_path, where it is not this test's.
+    return dataclasses.replace(cfg, allocation=AllocationSettings(**settings), investing_dir=None)
 
 
 def _day(store: Store, day: str, cash: float | None, acct: AccountRef = ACCT, positions=B_POSITIONS) -> None:
@@ -1128,3 +1130,664 @@ def test_a_ratio_entry_without_look_through_has_no_gap(store: Store, tmp_path: P
     amzn = _targets(store)[("brokerage", "AMZN")]
     assert (amzn["kind"], amzn["target"], amzn["gap"], amzn["side"], amzn["top"], amzn["note"]) == \
            ("direct_passive_ratio", 1.75, None, None, None, "no_look_through")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Opportunity system, Task 4: the split reads earnings dates and the week's purchases; allocation_targets publishes the
+# maximum and the gate
+# ---------------------------------------------------------------------------------------------------------------------
+
+from financial_data_collector.models import EarningsEvent
+
+GATE = {"tier": "core", "audited": "2026-10-01", "reviewed": "2026-10-01"}
+GATED_DOC = {"last_revised": "2026-10-01", "brokerage": [
+    {"ticker": "VOO", "type": "pct_of_account", "target": 50.0},
+    {"ticker": "AAPL", "type": "pct_of_account", "target": 20.0, "max": 30.0, "rebalance": "contributions",
+     "conviction": "medium", **GATE},
+    {"ticker": "JNJ", "type": "pct_of_account", "target": 10.0, "rebalance": "contributions", "conviction": "low", **GATE},
+    {"ticker": "KO", "type": "pct_of_account", "target": 10.0, "rebalance": "contributions", "conviction": "medium",
+     "tier": "core", "reviewed": "2026-10-01"}]}
+G_POSITIONS = (("VOO", 30000.0), ("AAPL", 9000.0), ("JNJ", 5000.0), ("KO", 5000.0))    # + 1000 cash: base 50,000
+
+
+def _report(symbol: str, day: str) -> EarningsEvent:
+    return EarningsEvent(symbol, day, None, None, None, None, None, "yahoo", None, None)
+
+
+@pytest.fixture
+def gated(store: Store, tmp_path: Path):
+    _types(store)
+    store.upsert_security("JNJ", None, "stock", "2026-10-01"); store.set_asset_type("JNJ", "stock")
+    for m, b in (("pe", "cheap"), ("p_fcf", "cheap"), ("ev_ebit", "usual")):
+        _score(store, "AAPL", m, b)
+    _day(store, "2026-10-30", 1000.0, positions=G_POSITIONS)
+    return store, _cfg(tmp_path, doc=GATED_DOC)
+
+
+def _notes_of(store: Store) -> set[tuple]:
+    return {(n["symbol"], n["reason"]) for n in store.open_proposal("brokerage")["notes"]}
+
+
+def _buy_row(day: str, symbol: str | None, units, price, amount, kind: str = "buy", acct: AccountRef = ACCT):
+    return TransactionRow(acct, day, kind, symbol, units, price, amount, 0.0, "", "fidelity_csv")
+
+
+def test_a_gated_name_takes_at_most_one_percent_and_the_others_say_why(gated):
+    store, cfg = gated
+    _run(store, cfg, 2)
+    p = store.open_proposal("brokerage")
+    assert [(l["symbol"], l["dollars"]) for l in p["lines"]] == [("AAPL", 500)]   # short 1000, cap 1% of 50,000
+    assert "weekly_cap" in p["lines"][0]["reasons"]
+    assert _notes_of(store) >= {("JNJ", "low_conviction"), ("KO", "not_audited"), ("VOO", "at_or_over_target")}
+
+
+def test_the_weekly_cap_counts_only_this_weeks_purchases(gated):
+    store, cfg = gated
+    store.write_transactions([_buy_row("2026-10-23", "AAPL", 1.0, 400.0, -400.0),
+                              _buy_row("2026-10-27", "AAPL", 1.0, 200.0, -200.0)])
+    _run(store, cfg, 2)
+    assert [l["dollars"] for l in store.open_proposal("brokerage")["lines"]] == [300]   # 10-23 is 7 days back: outside
+
+
+def test_a_purchase_inside_the_window_larger_than_the_cap_leaves_the_name_nothing(gated):
+    store, cfg = gated
+    store.write_transactions([_buy_row("2026-10-24", "AAPL", 1.0, 900.0, -900.0)])     # 6 days before the cash date
+    _run(store, cfg, 2)                                                                 # 500 - 900: floored at nothing
+    assert store.open_proposal("brokerage")["lines"] == []
+    assert ("AAPL", "weekly_cap") in _notes_of(store)
+    assert dict(store.query("SELECT gate FROM allocation_targets WHERE symbol = 'AAPL'")[0]) == {"gate": None}
+
+
+def test_a_purchase_exactly_seven_days_back_is_outside_the_window(gated):
+    store, cfg = gated
+    store.write_transactions([_buy_row("2026-10-23", "AAPL", 1.0, 900.0, -900.0)])
+    _run(store, cfg, 2)
+    assert [l["dollars"] for l in store.open_proposal("brokerage")["lines"]] == [500]
+
+
+def test_a_report_past_the_review_blocks_after_fourteen_days(gated):
+    store, cfg = gated
+    store.replace_earnings("AAPL", [_report("AAPL", "2026-10-10")])
+    _run(store, cfg, 2)
+    p = store.open_proposal("brokerage")                  # opens with no line: every name says why in its notes
+    assert p["lines"] == [] and ("AAPL", "review_overdue") in _notes_of(store)
+    row = dict(store.query("SELECT gate, reported_after_review FROM allocation_targets WHERE symbol = 'AAPL'")[0])
+    assert row == {"gate": "review_overdue", "reported_after_review": "2026-10-10"}
+
+
+def test_allocation_targets_publish_the_maximum_and_the_gate(gated):
+    store, cfg = gated
+    _run(store, cfg, 2)
+    got = {r["symbol"]: (r["maximum"], r["gate"]) for r in store.query("SELECT * FROM allocation_targets")}
+    assert got["AAPL"] == (30.0, None) and got["JNJ"] == (10.0, "low_conviction")
+    assert got["KO"] == (10.0, "not_audited") and got["VOO"] == (62.5, None)
+    assert dict(store.query("SELECT reported_after_review FROM allocation_targets WHERE symbol = 'VOO'")[0]) == \
+           {"reported_after_review": None}                # an ungated entry has none, whatever it reported
+
+
+def test_the_new_columns_read_through_a_read_only_connection(gated, tmp_path: Path):
+    store, cfg = gated
+    _run(store, cfg, 2)
+    store.close()
+    conn = sqlite3.connect(f"file:{tmp_path / 'w.db'}?mode=ro", uri=True)
+    try:
+        assert conn.execute("SELECT maximum, gate, reported_after_review FROM allocation_targets").fetchall()
+    finally:
+        conn.close()
+
+
+def test_split_bought_between_and_report_dates(store: Store):
+    store.write_transactions([_buy_row("2026-10-27", "AAPL", 2.0, 50.0, -100.0),
+                              _buy_row("2026-10-28", "SPAXX", 5.0, 1.0, -5.0)])
+    assert store.split_bought_between("Sample Brokerage", "2026-10-23", "2026-10-30") == {"AAPL": 100.0}
+    store.replace_earnings("AAPL", [_report("AAPL", "2026-07-30")])
+    assert store.split_report_dates(["AAPL", "KO"]) == {"AAPL": ("2026-07-30",), "KO": ()}
+
+
+def test_split_bought_between_reads_units_times_price_and_counts_no_negative(store: Store):
+    store.write_transactions([
+        _buy_row("2026-10-26", "AAPL", 2.0, 50.0, -100.0),
+        _buy_row("2026-10-27", "AAPL", 3.0, 10.0, None),                  # no amount: units x price
+        _buy_row("2026-10-28", "AAPL", 1.0, 40.0, 40.0),                  # money in, not a purchase: counts as zero
+        _buy_row("2026-10-29", "KO", None, None, None),                   # nothing to count
+        _buy_row("2026-10-29", None, 1.0, 5.0, -5.0),                     # no symbol
+        _buy_row("2026-10-29", "AAPL", 1.0, 70.0, 70.0, kind="sell"),
+        _buy_row("2026-10-29", "AAPL", 1.0, 70.0, -70.0, acct=ROTH)])
+    got = store.split_bought_between("Sample Brokerage", "2026-10-23", "2026-10-30")
+    assert got.get("AAPL") == 130.0 and got.get("KO", 0.0) == 0.0 and None not in got
+
+
+def test_a_second_run_with_nothing_new_rewrites_no_row_of_the_new_columns(gated):
+    store, cfg = gated
+    store.replace_earnings("AAPL", [_report("AAPL", "2026-10-10"), _report("AAPL", "2026-07-30")])
+    _run(store, cfg, 2)
+
+    def snap():
+        return [tuple(r) for r in store.query(
+            "SELECT rowid, account_key, symbol, maximum, gate, reported_after_review FROM allocation_targets_raw "
+            "ORDER BY symbol")]
+
+    before = snap()
+    assert any(r[4] == "review_overdue" for r in before)
+    _run(store, cfg, 3)
+    assert snap() == before                                 # same rowids: INSERT OR REPLACE never ran on them
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Opportunity system, Task 6: candidate bands (every scored company not held) and the counts behind a band
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _msft(store: Store) -> None:
+    store.upsert_security("MSFT", None, "stock", "2026-10-01"); store.set_asset_type("MSFT", "stock")
+    for m, b in (("pe", "cheap"), ("p_fcf", "cheap"), ("ev_ebit", "cheap"), ("ps", "usual")):
+        _score(store, "MSFT", m, b)
+    _score(store, "MSFT", "fcf_margin_change", None, value=0.01)
+    _score(store, "MSFT", "op_margin_change", None, value=0.02)
+
+
+def _candidates(store: Store) -> dict[str, dict]:
+    return {r["symbol"]: dict(r) for r in store.query("SELECT * FROM candidate_bands")}
+
+
+def test_candidate_bands_cover_scored_companies_not_held(setup):
+    store, cfg = setup
+    _msft(store)
+    _run(store, cfg, 2)
+    rows = _candidates(store)
+    assert set(rows) == {"MSFT"}                                   # AAPL is held, KO has no score, VOO is a fund
+    m = rows["MSFT"]
+    assert (m["band"], m["reasons"], m["agreed"], m["counted"]) == ("cheap", "cheap_by:pe+p_fcf+ev_ebit", 3, 4)
+    assert (m["fcf_margin_change"], m["op_margin_change"]) == (0.01, 0.02)
+    assert (m["date"], m["checked_at"], m["hold_ids"]) == ("2026-10-29", "2026-11-01T11:00:00Z", None)
+    assert json.loads(m["sources"])[0]["label"] == "valuation_scores pe"
+
+
+def test_holding_bands_gain_agreed_and_counted(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    assert tuple(store.query("SELECT agreed, counted FROM holding_bands WHERE symbol = 'AAPL'")[0]) == (2, 3)
+    assert tuple(store.query("SELECT agreed, counted FROM holding_bands WHERE symbol = 'VOO'")[0]) == (0, 0)
+
+
+def test_a_held_symbol_is_never_a_candidate_and_one_that_stops_being_held_becomes_one(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    assert "AAPL" in _bands(store) and "AAPL" not in _candidates(store)
+    _day(store, "2026-10-31", 500.0, positions=(("VOO", 300.0), ("KO", 100.0)))        # AAPL sold
+    _run(store, cfg, 3)
+    assert "AAPL" not in _bands(store)
+    assert _candidates(store)["AAPL"]["band"] == "cheap"
+    _day(store, "2026-11-01", 500.0, positions=(("VOO", 300.0), ("KO", 100.0), ("AAPL", 50.0)))   # bought again
+    _run(store, cfg, 4)
+    assert "AAPL" in _bands(store) and "AAPL" not in _candidates(store)
+
+
+def test_a_parked_company_and_a_company_typed_otherwise_are_not_candidates(setup):
+    store, cfg = setup
+    _msft(store)
+    store.upsert_security("PRK", None, "stock", "2026-10-01"); store.set_asset_type("PRK", "stock")
+    store.conn.execute("UPDATE securities SET parked_reason = 'no_prices' WHERE symbol = 'PRK'"); store.conn.commit()
+    _score(store, "PRK", "pe", "cheap")
+    _score(store, "VOO", "pe", "cheap")
+    _run(store, cfg, 2)
+    assert set(_candidates(store)) == {"MSFT"}
+
+
+def test_candidate_bands_are_published_with_no_accounts_configured(store: Store, tmp_path: Path):
+    _msft(store)
+    _run(store, _cfg(tmp_path, accounts={}), 2)
+    assert set(_candidates(store)) == {"MSFT"}
+
+
+def test_a_hold_on_a_deciding_score_blanks_a_candidates_band(setup):
+    store, cfg = setup
+    _msft(store)
+    _run(store, cfg, 2)
+    store.check_record("scores", [Finding("scores", "MSFT", "score:pe", "2026-10-29", None, "hold", "bad")], NOW)
+    m = _candidates(store)["MSFT"]
+    assert m["band"] is None and m["hold_ids"] is not None
+    assert store.query("SELECT band FROM candidate_bands_raw WHERE symbol = 'MSFT'")[0][0] == "cheap"   # raw kept
+    store.check_record("scores", [Finding("scores", "MSFT", "score:implied_growth", "2026-10-29", None, "hold",
+                                          "bad")], NOW)                         # a hold elsewhere clears this one
+    assert _candidates(store)["MSFT"]["band"] == "cheap"
+
+
+def test_candidate_bands_carry_the_sector(setup):
+    store, cfg = setup
+    _msft(store)
+    store.conn.execute("UPDATE securities SET sector = 'technology' WHERE symbol = 'MSFT'"); store.conn.commit()
+    _run(store, cfg, 2)
+    assert _candidates(store)["MSFT"]["sector"] == "technology"
+
+
+def test_candidate_bands_rebuild_without_churn_and_read_only(setup, tmp_path: Path):
+    store, cfg = setup
+    _msft(store)
+    _run(store, cfg, 2)
+
+    def snap():
+        return [tuple(r) for r in store.query("SELECT rowid, * FROM candidate_bands_raw ORDER BY symbol")]
+
+    before = snap()
+    _run(store, cfg, 3)
+    assert snap() == before                               # same rowids: INSERT OR REPLACE never ran on them
+    ro = sqlite3.connect(f"file:{store.path}?mode=ro", uri=True)
+    try:
+        rows = ro.execute("SELECT symbol, band, agreed, counted, sector FROM candidate_bands").fetchall()
+        assert rows == [("MSFT", "cheap", 3, 4, None)]
+        assert ro.execute("SELECT agreed, counted FROM holding_bands WHERE symbol = 'AAPL'").fetchall() == [(2, 3)]
+    finally:
+        ro.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Opportunity system, Task 7: facts for the sell side (data only)
+# ---------------------------------------------------------------------------------------------------------------------
+
+LOT = ("account_id", "symbol", "open_date", "units_open", "units_left", "cost_total", "cost_per_unit", "cost_known",
+       "source_tx_id")
+
+
+def _lots(store: Store, symbol: str, *pairs: tuple[str, float]) -> None:
+    acct = store.query("SELECT id FROM accounts WHERE label = 'Sample Brokerage'")[0][0]
+    store.conn.executemany(
+        f"INSERT INTO lots ({', '.join(LOT)}) VALUES (?, ?, ?, ?, ?, ?, ?, 1, NULL)",
+        [(acct, symbol, d, u, u, u * 50.0, 50.0) for d, u in pairs])
+    store.conn.commit()
+
+
+def _facts(store: Store) -> dict[tuple[str, str], dict]:
+    return {(r["account_key"], r["symbol"]): dict(r) for r in store.query("SELECT * FROM sell_facts")}
+
+
+def test_sell_facts_are_published_with_the_hold_applied_band(setup, tmp_path: Path):
+    store, cfg = setup
+    _lots(store, "AAPL", ("2025-01-02", 0.6), ("2026-09-01", 0.4))
+    _run(store, cfg, 2)
+    facts = _facts(store)
+    assert set(facts) == {("brokerage", "AAPL"), ("brokerage", "KO")}            # stocks only: VOO is a fund
+    a = facts[("brokerage", "AAPL")]
+    assert (a["date"], a["held_value"], a["weight_pct"], a["target_pct"], a["max_pct"], a["over_max"]) == \
+           ("2026-10-30", 100.0, 10.0, 20.0, 25.0, 0)
+    assert (a["band"], a["band_reasons"]) == ("cheap", "missing:ps,cheap_by:pe+p_fcf,quality_unknown")
+    assert (a["long_term_pct"], a["short_term_value"], a["lot_units"], a["position_units"]) == (60.0, 40.0, 1.0, 1.0)
+    assert json.loads(a["sources"])[0] == \
+           {"kind": "feed", "label": "sizing-targets.json", "date": "2026-10-01", "ref": "brokerage/AAPL"}
+    # a position with no lots is unknown, not zero held over a year
+    k = facts[("brokerage", "KO")]
+    assert (k["long_term_pct"], k["short_term_value"], k["lot_units"], k["position_units"]) == (None, None, None, 1.0)
+    assert (k["band"], k["band_reasons"]) == ("usual", "no_scores")
+    # a hold on a deciding score blanks the band here, as in holding_bands
+    store.check_record("scores", [Finding("scores", "AAPL", "score:pe", "2026-10-29", None, "hold", "bad")], NOW)
+    a = _facts(store)[("brokerage", "AAPL")]
+    assert a["band"] is None and a["band_reasons"] == "missing:ps,cheap_by:pe+p_fcf,quality_unknown"
+    assert store.query("SELECT band FROM holding_bands_raw WHERE symbol = 'AAPL'")[0][0] == "cheap"
+
+
+def test_over_its_maximum_is_a_fact_and_a_sold_position_leaves(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    _day(store, "2026-10-31", 0.0, positions=(("VOO", 300.0), ("AAPL", 400.0), ("KO", 100.0)))   # AAPL 50% of 800
+    _run(store, cfg, 3)
+    a = _facts(store)[("brokerage", "AAPL")]
+    assert (a["weight_pct"], a["max_pct"], a["over_max"]) == (50.0, 25.0, 1)
+    _day(store, "2026-11-01", 0.0, positions=(("VOO", 300.0), ("KO", 100.0)))                     # AAPL sold
+    _run(store, cfg, 4)
+    assert set(_facts(store)) == {("brokerage", "KO")}
+
+
+def test_sell_facts_hold_data_and_no_proposal_or_wording(setup):
+    store, cfg = setup
+    _lots(store, "AAPL", ("2025-01-02", 1.0))
+    _run(store, cfg, 2)
+    cols = [r[1] for r in store.query("PRAGMA table_info(sell_facts)")]
+    assert cols == ["account_key", "symbol", "date", "held_value", "weight_pct", "target_pct", "max_pct", "over_max",
+                    "band", "band_reasons", "long_term_pct", "short_term_value", "lot_units", "position_units",
+                    "sources"]
+    text = json.dumps([list(r) for r in store.query("SELECT * FROM sell_facts")]).lower()
+    for word in ("buy", "sell", "sale", "trim", "reduce", "should", "recommend"):
+        assert word not in text and word not in " ".join(cols)
+
+
+def test_sell_facts_rebuild_without_churn_and_read_only(setup):
+    store, cfg = setup
+    _lots(store, "AAPL", ("2025-01-02", 1.0))
+    _run(store, cfg, 2)
+
+    def snap():
+        return [tuple(r) for r in store.query("SELECT rowid, * FROM sell_facts_raw ORDER BY symbol")]
+
+    before = snap()
+    assert before
+    _run(store, cfg, 3)
+    assert snap() == before                                 # same rowids: INSERT OR REPLACE never ran on them
+    ro = sqlite3.connect(f"file:{store.path}?mode=ro", uri=True)
+    try:
+        rows = ro.execute("SELECT symbol, band, long_term_pct FROM sell_facts ORDER BY symbol").fetchall()
+        assert rows == [("AAPL", "cheap", 100.0), ("KO", "usual", None)]
+    finally:
+        ro.close()
+
+
+def test_a_roth_stock_without_an_entry_still_has_a_weight(store: Store, tmp_path: Path):
+    _types(store)
+    _day(store, "2026-10-30", None, acct=ROTH, positions=(("VFIAX", 900.0), ("KO", 100.0)))
+    _run(store, _cfg(tmp_path), 2)
+    k = _facts(store)[("roth", "KO")]
+    assert (k["weight_pct"], k["target_pct"], k["max_pct"], k["over_max"]) == (10.0, None, None, None)
+
+
+# ---- whole-branch review, finding 1: a proposal made under older rules does not stay open ---------------------
+
+def _lines_of(store: Store, pid: int) -> list[tuple]:
+    return [tuple(r) for r in store.query("SELECT * FROM allocation_lines_raw WHERE proposal_id = ? ORDER BY symbol",
+                                          (pid,))]
+
+
+def test_a_proposal_is_stamped_with_the_rules_that_made_it(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    assert store.open_proposal("brokerage")["rules_version"] == S.RULES_VERSION
+
+
+def test_an_open_proposal_with_no_stamp_is_made_again_for_the_same_cash(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    old = store.open_proposal("brokerage")
+    old_lines = _lines_of(store, old["id"])
+    assert old_lines
+    store.conn.execute("UPDATE allocation_proposals_raw SET rules_version = NULL WHERE id = ?", (old["id"],))
+    store.conn.commit()                                   # as a proposal written before the rules were stamped reads
+    rep = _run(store, cfg, 3)                             # the same 500 of cash
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    new = store.open_proposal("brokerage")
+    assert new["id"] != old["id"] and new["rules_version"] == S.RULES_VERSION and new["cash"] == 500.0
+    gone = dict(store.query("SELECT status, closed_cash FROM allocation_proposals_raw WHERE id = ?", (old["id"],))[0])
+    assert gone == {"status": "replaced", "closed_cash": 500.0}
+    assert _lines_of(store, old["id"]) == old_lines       # a replaced proposal keeps its lines: never deleted
+    before = _all_rows(store)
+    rep = _run(store, cfg, 4)                             # nothing new: nothing written
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 0, 0) and _all_rows(store) == before
+
+
+def test_an_open_proposal_made_under_the_current_rules_is_left_alone(setup):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    before = _all_rows(store)
+    rep = _run(store, cfg, 3)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 0, 0) and _all_rows(store) == before
+
+
+# ---- whole-branch review, finding 4: allocation_targets_raw is keyed on the account and the symbol --------------
+
+def _target_row(account_key: str, symbol: str, account_type: str | None) -> "TargetRow":
+    from financial_data_collector.models import TargetRow
+    return TargetRow(account_key, account_type, symbol, "contributions", "pct_of_account", 10.0, 100.0, 0.0, "on", 5.0,
+                     "2026-10-30", (), None, 12.5, None, None)
+
+
+def _target_snap(store: Store) -> list[tuple]:
+    return [tuple(r) for r in store.query("SELECT rowid, * FROM allocation_targets_raw ORDER BY rowid")]
+
+
+def test_allocation_targets_already_right_are_not_rewritten_and_a_removed_one_goes(store: Store):
+    rows = [_target_row("brokerage", "AAPL", "brokerage"), _target_row("brokerage", "KO", "brokerage"),
+            _target_row("roth", "VFIAX", None), _target_row("roth", "GLD", None)]      # an account of unknown type
+    store.replace_allocation_targets(rows)
+    before, changes = _target_snap(store), store.conn.total_changes
+    store.replace_allocation_targets(rows)
+    assert _target_snap(store) == before and store.conn.total_changes == changes     # nothing written at all
+    store.replace_allocation_targets([rows[0], rows[2]])
+    assert {(r[0], r[1]) for r in store.query("SELECT account_key, symbol FROM allocation_targets_raw")} == \
+           {("brokerage", "AAPL"), ("roth", "VFIAX")}
+
+
+def test_a_second_run_keeps_every_target_rowid_and_a_symbol_removed_from_the_file_goes(setup, tmp_path: Path):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    before, changes = _target_snap(store), store.conn.total_changes
+    assert before
+    _run(store, cfg, 3)
+    assert _target_snap(store) == before and store.conn.total_changes == changes   # the run wrote nothing at all
+    doc = dict(TARGETS_DOC, brokerage=[e for e in TARGETS_DOC["brokerage"] if e["ticker"] != "AAPL"])
+    _run(store, _cfg(tmp_path, doc), 4)
+    assert {r[0] for r in store.query("SELECT symbol FROM allocation_targets_raw")} == {"VOO", "KO"}
+
+
+def test_new_rules_make_an_open_proposal_again(setup, monkeypatch):
+    store, cfg = setup
+    _run(store, cfg, 2)
+    old = store.open_proposal("brokerage")
+    monkeypatch.setattr(S, "RULES_VERSION", S.RULES_VERSION + 1)
+    rep = _run(store, cfg, 3)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    assert store.open_proposal("brokerage")["rules_version"] == S.RULES_VERSION
+    assert store.query("SELECT status FROM allocation_proposals_raw WHERE id = ?", (old["id"],))[0][0] == "replaced"
+
+
+# ---- stock lifecycle plan 5, Task 3: his exit decision, read from the investing folder's research status files ----
+# (`research/pipeline/<T>.json`, field `exit`; derive/exits.py). An exit stands while it is neither cancelled nor
+# closed: the name then gets no line (`exiting`), and does not count toward the limit of held names.
+
+
+EXIT_DOC = {"last_revised": "2026-10-01", "brokerage": [
+    {"ticker": "VOO", "type": "pct_of_account", "target": 50.0},
+    {"ticker": "AAPL", "type": "pct_of_account", "target": 20.0, "max": 30.0, "rebalance": "contributions",
+     "conviction": "medium", **GATE},
+    {"ticker": "MSFT", "type": "pct_of_account", "target": 20.0, "max": 30.0, "rebalance": "contributions",
+     "conviction": "medium", **GATE}]}
+E_POSITIONS = (("VOO", 30000.0), ("AAPL", 9000.0), ("MSFT", 9000.0))     # + 600 cash: base 48,600, weekly cap 486
+DECIDED = "2026-11-02T15:00:00Z"
+
+
+def _status(cfg, name: str, exit_record: object = None, *, text: str | None = None) -> None:
+    """Write `research/pipeline/<name>.json` in the invented investing folder: a status file with that `exit`, or
+    `text` as it stands."""
+    folder = cfg.investing_dir / "research" / "pipeline"
+    folder.mkdir(parents=True, exist_ok=True)
+    body = text if text is not None else json.dumps({"ticker": name, "stage": "audited", "exit": exit_record})
+    (folder / f"{name}.json").write_text(body, encoding="utf-8")
+
+
+def _exit(cancelled: str | None = None, closed: str | None = None) -> dict:
+    return {"reason": "broken", "decided": DECIDED, "cancelled": cancelled, "closed": closed}
+
+
+def _lines(store: Store, key: str = "brokerage") -> list[tuple]:
+    return [(l["symbol"], l["dollars"]) for l in store.open_proposal(key)["lines"]]
+
+
+def _gates(store: Store) -> dict[str, str | None]:
+    return {r["symbol"]: r["gate"] for r in store.query("SELECT symbol, gate FROM allocation_targets")}
+
+
+@pytest.fixture
+def exits(store: Store, tmp_path: Path):
+    _types(store)
+    store.upsert_security("MSFT", None, "stock", "2026-10-01"); store.set_asset_type("MSFT", "stock")
+    for m, b in (("pe", "cheap"), ("p_fcf", "cheap"), ("ev_ebit", "usual")):
+        _score(store, "AAPL", m, b)
+    _day(store, "2026-10-30", 600.0, positions=E_POSITIONS)
+    cfg = dataclasses.replace(_cfg(tmp_path, doc=EXIT_DOC), investing_dir=tmp_path / "investing")
+    return store, cfg
+
+
+def test_an_exiting_name_gets_no_line_and_frees_its_slot(exits):
+    store, cfg = exits
+    _run(store, cfg, 2)                                   # no exit on file: both names short 720, AAPL cheap
+    assert _lines(store) == [("AAPL", 360), ("MSFT", 240)]
+    assert _gates(store) == {"VOO": None, "AAPL": None, "MSFT": None}
+    first = store.open_proposal("brokerage")["id"]
+
+    _status(cfg, "AAPL", _exit())                         # he decides to sell out of AAPL: the same cash, split again
+    rep = _run(store, cfg, 3)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    p = store.open_proposal("brokerage")
+    assert p["id"] != first and p["cash"] == 600.0
+    assert _lines(store) == [("MSFT", 486)] and p["waits"] == 114.0      # its dollars go on, as far as the cap allows
+    assert ("AAPL", "exiting") in _notes_of(store)
+    assert _gates(store) == {"VOO": None, "AAPL": "exiting", "MSFT": None}
+    row = dict(store.query("SELECT held_value, side, gap FROM allocation_targets WHERE symbol = 'AAPL'")[0])
+    assert row == {"held_value": 9000.0, "side": "short", "gap": 720.0}  # still held, still measured
+    # (the limit of held names is a reader's to count: the gate column above is what leaves the exiting one out)
+    assert store.query("SELECT status FROM allocation_proposals_raw WHERE id = ?", (first,))[0][0] == "replaced"
+
+    before = _all_rows(store)                             # and then nothing moves: no churn
+    rep = _run(store, cfg, 4)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 0, 0) and _all_rows(store) == before
+
+    # decided, then cancelled (the plan's Review Focus 1): its lines come back, and it counts again
+    _status(cfg, "AAPL", _exit(cancelled="2026-11-04T09:00:00Z"))
+    rep = _run(store, cfg, 5)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    assert _lines(store) == [("AAPL", 360), ("MSFT", 240)] and _gates(store)["AAPL"] is None
+
+    # decided again, the shares sold, and `close` not yet run: still in the targets file, still exiting, still nothing
+    _status(cfg, "AAPL", _exit())
+    _day(store, "2026-11-05", 9600.0, positions=(("VOO", 30000.0), ("MSFT", 9000.0)))
+    _run(store, cfg, 6)
+    p = store.open_proposal("brokerage")
+    assert p["cash"] == 9600.0 and "AAPL" not in dict(_lines(store)) and ("AAPL", "exiting") in _notes_of(store)
+    assert _gates(store)["AAPL"] == "exiting"
+
+
+def test_a_cancelled_exit_gets_lines_again(exits):
+    store, cfg = exits
+    _status(cfg, "AAPL", _exit())
+    rep = _run(store, cfg, 2)
+    assert (rep.opened, rep.replaced, rep.spent) == (1, 0, 0)
+    assert _lines(store) == [("MSFT", 486)] and ("AAPL", "exiting") in _notes_of(store)
+    exiting = store.open_proposal("brokerage")["id"]
+
+    _status(cfg, "AAPL", _exit(cancelled="2026-11-03T09:00:00Z"))        # he takes it back: ordinary again
+    rep = _run(store, cfg, 3)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    assert _lines(store) == [("AAPL", 360), ("MSFT", 240)]
+    assert "exiting" not in {reason for _, reason in _notes_of(store)}
+    assert _gates(store) == {"VOO": None, "AAPL": None, "MSFT": None}
+    assert store.query("SELECT status FROM allocation_proposals_raw WHERE id = ?", (exiting,))[0][0] == "replaced"
+
+    before = _all_rows(store)
+    rep = _run(store, cfg, 4)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 0, 0) and _all_rows(store) == before
+
+
+def test_a_closed_exit_and_an_empty_one_are_not_exiting(exits):
+    store, cfg = exits
+    _status(cfg, "AAPL", _exit(closed="2026-11-03T09:00:00Z"))           # archived, and still in the targets file
+    _status(cfg, "MSFT", None)
+    _run(store, cfg, 2)
+    assert _lines(store) == [("AAPL", 360), ("MSFT", 240)] and _gates(store)["AAPL"] is None
+
+
+def test_a_missing_investing_folder_is_said(exits):
+    """No investing folder configured: there is no exit to read and nothing to say. One configured that is not there
+    (a drive not mounted, a folder moved) reads as no exit too, and the step says so: an exit he decided is not
+    being kept while the folder is away."""
+    store, cfg = exits
+    named = dataclasses.replace(cfg, investing_named=True)           # config.toml gives the folder
+    rep = _run(store, dataclasses.replace(named, investing_dir=None), 2)
+    assert rep.skipped is None and not [n for n in rep.notes if n.startswith("exits")]
+    (cfg.root / "a-file").write_text("x", encoding="utf-8")
+    for n, folder in enumerate((cfg.investing_dir / "missing", cfg.root / "a-file"), start=3):
+        rep = _run(store, dataclasses.replace(named, investing_dir=folder), n)
+        assert rep.skipped is None and [n for n in rep.notes if n.startswith("exits")] == [
+            "exits: the investing folder is not there, none read"]
+        assert str(cfg.root) not in " ".join(rep.notes)              # a note never carries a path
+    assert _lines(store) == [("AAPL", 360), ("MSFT", 240)]
+    # a folder config.toml does not name is only the default place to look: not there, and nothing to say
+    rep = _run(store, dataclasses.replace(cfg, investing_dir=cfg.investing_dir / "missing", investing_named=False), 5)
+    assert not [n for n in rep.notes if n.startswith("exits")]
+    named.investing_dir.mkdir(exist_ok=True)                         # there, with no status file yet: nothing to say
+    rep = _run(store, named, 6)
+    assert not [n for n in rep.notes if n.startswith("exits")]
+
+
+def test_a_status_file_that_cannot_be_read_never_fails_the_run_and_moves_no_open_proposal(exits):
+    store, cfg = exits
+    _status(cfg, "AAPL", _exit())
+    _status(cfg, "KO", text="[]")                         # a name this account has no entry for
+    rep = _run(store, cfg, 2)
+    assert _lines(store) == [("MSFT", 486)]
+    assert "exits: 1 status file not read" in rep.notes   # a count in the step's note, never a name
+    assert not [n for n in store.open_proposal("brokerage")["notes"] if str(n["reason"]).startswith("exits")]
+    before = _all_rows(store)
+
+    _status(cfg, "AAPL", text="{not json")                # AAPL's own file cannot be read: its exit is not known
+    rep = _run(store, cfg, 3)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 0, 0) and _all_rows(store) == before
+    assert "exits: 2 status files not read" in rep.notes
+    assert _gates(store)["AAPL"] is None                  # the table says what was read this run: no exit
+
+    _day(store, "2026-11-04", 700.0, positions=E_POSITIONS)             # new cash while it cannot be read
+    rep = _run(store, cfg, 5)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    assert "AAPL" in dict(_lines(store))                  # passed over: read as no exit, and said on the proposal
+    assert {"symbol": None, "reason": "exits: AAPL: status file cannot be read"} in \
+           store.open_proposal("brokerage")["notes"]
+    assert "KO" not in json.dumps(store.open_proposal("brokerage")["notes"])
+
+    _status(cfg, "AAPL", _exit())                         # readable again: the line to an exiting name goes
+    rep = _run(store, cfg, 6)
+    assert (rep.opened, rep.replaced, rep.spent) == (0, 1, 0)
+    assert "AAPL" not in dict(_lines(store)) and ("AAPL", "exiting") in _notes_of(store)
+    assert "exits: 1 status file not read" in rep.notes
+
+
+def test_a_record_not_written_as_its_contract_says_is_said_on_the_proposal(exits):
+    store, cfg = exits
+    _status(cfg, "AAPL", dict(_exit(), decided="last week"))            # stands by the rule; when is not known
+    _status(cfg, "MSFT", text=json.dumps({"ticker": "MSFT", "exit": "yes"}))    # no record at all: not known
+    rep = _run(store, cfg, 2)
+    assert _lines(store) == [("MSFT", 486)] and ("AAPL", "exiting") in _notes_of(store)
+    notes = store.open_proposal("brokerage")["notes"]
+    assert {"symbol": None, "reason": "exits: AAPL: exit's decided time is not a UTC time"} in notes
+    assert {"symbol": None, "reason": "exits: MSFT: exit is not a record"} in notes
+    assert "exits: 1 exit record not as written" in rep.notes and "exits: 1 status file not read" in rep.notes
+
+
+def test_an_exit_bars_a_line_in_every_configured_account(store: Store, tmp_path: Path):
+    _types(store)
+    _day(store, "2026-10-30", 500.0)
+    _day(store, "2026-10-30", 300.0, acct=ROTH, positions=R_POSITIONS)
+    doc = dict(TARGETS_DOC, roth=[{"ticker": "VFIAX", "type": "pct_of_account", "target": 90.0},
+                                  {"ticker": "VOO", "type": "pct_of_account", "target": 5.0}])
+    cfg = dataclasses.replace(_cfg(tmp_path, doc=doc), investing_dir=tmp_path / "investing")
+    _status(cfg, "VOO", _exit())
+    _run(store, cfg, 2)
+    assert "VOO" not in dict(_lines(store)) and "VOO" not in dict(_lines(store, "roth"))
+    assert {(r["account_key"], r["gate"]) for r in store.query(
+        "SELECT account_key, gate FROM allocation_targets WHERE symbol = 'VOO'")} == \
+           {("brokerage", "exiting"), ("roth", "exiting")}
+
+
+def test_an_exiting_name_does_not_sway_the_week(held_back):
+    """VOO premium is two thirds of what is short: the week holds on. Exiting, it is no destination, so it says nothing
+    about the week: AAPL alone is short, the week goes, and AAPL fills to its top."""
+    store, cfg = held_back
+    cfg = dataclasses.replace(cfg, investing_dir=cfg.root / "investing")
+    _status(cfg, "VOO", _exit())
+    _run(store, cfg, 2)
+    assert _week(store)[:3] == (7, "go", 1.0)
+    assert _lines(store) == [("AAPL", 150)] and ("VOO", "exiting") in _notes_of(store)
+    assert "premium" not in [x["code"] for x in store.open_proposal("brokerage")["parts"]]
+
+
+def test_a_speculation_never_gets_a_line_and_its_members_are_published(store: Store, tmp_path: Path):
+    """The speculation section (investing decisions.md 2026-11-22): DIS held, scored cheap, listed as a speculation
+    with no brokerage entry. The split gives it nothing; publish writes it to speculation_members_raw."""
+    _types(store)
+    store.upsert_security("DIS", None, "stock", "2026-10-01")
+    store.set_asset_type("DIS", "stock")
+    for symbol in ("AAPL", "DIS"):
+        for m, b in (("pe", "cheap"), ("p_fcf", "cheap"), ("ev_ebit", "cheap")):
+            _score(store, symbol, m, b)
+    _day(store, "2026-10-30", 500.0, positions=B_POSITIONS + (("DIS", 60.0),))
+    doc = {**TARGETS_DOC, "speculation": {"cap": 4.0, "of": "household", "rationale": "Rule 9.",
+                                          "names": [{"ticker": "DIS", "conviction": "low", "audited": "2026-11-17",
+                                                     "reviewed": "2026-11-17"}]}}
+    rep = _run(store, _cfg(tmp_path, doc), 2)
+    assert rep.opened == 1
+    assert "DIS" not in {l["symbol"] for l in store.open_proposal("brokerage")["lines"]}
+    assert [tuple(r) for r in store.query("SELECT symbol, cap FROM speculation_members_raw")] == [("DIS", 4.0)]
+    assert "DIS" not in {r[0] for r in store.query("SELECT symbol FROM allocation_targets_raw")}

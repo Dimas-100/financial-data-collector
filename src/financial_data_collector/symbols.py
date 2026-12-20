@@ -6,6 +6,8 @@ to_tiingo / to_yfinance / to_sec.
 """
 from __future__ import annotations
 
+import re
+
 # Fidelity core / money-market positions. These are cash, not holdings.
 MONEY_MARKET: frozenset[str] = frozenset(
     {"SPAXX", "FDRXX", "FZFXX", "FCASH", "FDLXX", "SPRXX", "FZDXX", "FZCXX", "CORE"}
@@ -53,6 +55,23 @@ def canonical(raw: str) -> str:
         return sym
     sym = sym.replace("/", ".").replace("-", ".")
     return _NO_SEPARATOR_ALIASES.get(sym, sym)
+
+
+_TICKER = re.compile(r"[A-Z0-9]+(\.[A-Z0-9]+)?")
+
+
+def ticker_stem(stem: str) -> str | None:
+    """The symbol a file or a folder of the investing repo is named by, or None when its name is no ticker.
+
+    The ONE rule for every name read off that repo's disk: a research or primer status file's stem
+    (`research/pipeline/<T>.json`, `research/primers/<T>.json`) and a ledger's folder (`tracking/<T>/`). A ticker is
+    written there in upper case; its spelling is canonicalised (`BRK-B`, `BRKB` and `BRK.B` are one name). A stem
+    with a lower-case letter is not a ticker: `<T>-close` (a close run's own status) and `<T>.data` (a primer's data
+    block) would otherwise read as a share class of the name, and a stray folder as a company."""
+    if not isinstance(stem, str) or stem != stem.upper():
+        return None
+    symbol = canonical(stem)
+    return symbol if _TICKER.fullmatch(symbol) else None
 
 
 def exposure_alias(raw: str) -> str:

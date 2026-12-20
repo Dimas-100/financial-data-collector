@@ -1,0 +1,18 @@
+{
+  "cik": "0000000077",
+  "name": "Synthetic Heavy Filer Co",
+  "tickers": ["HVY"],
+  "filings": {
+    "recent": {
+      "accessionNumber": ["0000000077-26-000500", "0000000077-26-000400"],
+      "filingDate": ["2026-12-01", "2025-11-20"],
+      "reportDate": ["", ""],
+      "form": ["4", "4"],
+      "primaryDocument": ["hvy-form4.xml", "hvy-form4.xml"]
+    },
+    "files": [
+      {"name": "CIK0000000077-submissions-002.json", "filingCount": 40, "filingFrom": "2019-01-04", "filingTo": "2023-06-30"},
+      {"name": "CIK0000000077-submissions-001.json", "filingCount": 40, "filingFrom": "2023-07-01", "filingTo": "2025-11-19"}
+    ]
+  }
+}

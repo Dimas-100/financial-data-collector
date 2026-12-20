@@ -134,7 +134,7 @@ def test_replace_line_items(store: Store):
 def test_concept_rules_sorted(store: Store):
     rules = store.concept_rules()
     rev = [r for r in rules if r.line_item == "revenue"]
-    assert [r.priority for r in rev] == [1, 2, 3, 4]
+    assert [(r.taxonomy, r.priority) for r in rev] == [("us-gaap", n) for n in (1, 2, 3, 4)] + [("report", 9)]
     assert rev[0].kind == "duration" and rev[0].statement == "income"
 
 
@@ -176,6 +176,30 @@ def test_newer_same_day_snapshot_drops_sold_positions_of_same_source(store: Stor
     assert store.query("SELECT amount FROM cash_balances")[0][0] == 255.0
 
 
+def snap(source: str, fetched: str, symbols: list[str]) -> Snapshot:
+    """One fictional Fidelity brokerage account's statement on 2026-03-02 from one feed."""
+    return Snapshot("2026-03-02", source, [PositionRow(ACCT, s, None, 1, 10.0, 10.0) for s in symbols],
+                    [CashRow(ACCT, 5.0)], fetched_at=fetched)
+
+
+def test_a_plaid_snapshot_replaces_a_same_day_snaptrade_one(store: Store):
+    store.write_snapshot(snap(source="snaptrade", fetched="2026-03-02T01:00:00Z", symbols=["AAA", "BBB"]))
+    store.write_snapshot(snap(source="plaid", fetched="2026-03-02T13:00:00Z", symbols=["AAA"]))
+    rows = store.query("SELECT symbol, source FROM position_snapshots WHERE as_of_date='2026-03-02'")
+    assert [tuple(r) for r in rows] == [("AAA", "plaid")]
+
+
+def test_an_older_feed_snapshot_arriving_late_is_ignored(store: Store):
+    store.write_snapshot(snap(source="plaid", fetched="2026-03-02T13:00:00Z", symbols=["AAA"]))
+    store.write_snapshot(snap(source="snaptrade", fetched="2026-03-02T01:00:00Z", symbols=["AAA", "BBB"]))
+    assert {r[0] for r in store.query("SELECT symbol FROM position_snapshots WHERE as_of_date='2026-03-02'")} == {"AAA"}
+
+
+def test_plaid_snapshots_count_as_pre_open(store: Store):
+    store.write_snapshot(snap(source="plaid", fetched="2026-03-02T13:00:00Z", symbols=["AAA"]))
+    assert set(store.snapshot_fetch_times().values()) == {store._FEED_PRE_OPEN}
+
+
 def test_crypto_account_holdings_are_classified_crypto(store: Store):
     crypto = AccountRef("Webull Crypto", "other", "webull", "crypto")
     store.write_snapshot(Snapshot("2026-01-02", "snaptrade", [PositionRow(crypto, "BTC", "BITCOIN", 0.01, 60000.0, 600.0)], []))
@@ -212,6 +236,63 @@ def test_a_repeat_the_feed_no_longer_sends_is_removed(store: Store):
         [("contribution", 100.0), ("dividend", 9.0)]
     assert store.write_transactions([deposit, deposit, deposit]) == 2    # three real deposits later: all kept
     assert store.query("SELECT COUNT(*) FROM transactions WHERE type = 'contribution'")[0][0] == 3
+
+
+def test_a_transfer_already_stored_as_other_is_retyped_not_stored_twice(store: Store):
+    # Before finance's export named Fidelity's "TRANSFERRED ..." rows, one arrived as OTHER and was stored `other`.
+    # The same row now arrives as `transfer`: its type is in the dedupe key, so without this it would land a second
+    # time and the replay would count the money twice (a deposit that reads as a gain).
+    old = TransactionRow(ACCT, "2026-11-30", "other", None, None, None, 2000.0, None, "OTHER", "plaid")
+    new = TransactionRow(ACCT, "2026-11-30", "transfer", None, None, None, 2000.0, None, "TRANSFER", "plaid")
+    assert store.write_transactions([old]) == 1
+    assert store.write_transactions([new]) == 0
+    assert [tuple(r) for r in store.query("SELECT type, amount, description FROM transactions")] == \
+        [("transfer", 2000.0, "TRANSFER")]
+    assert store.write_transactions([new]) == 0                    # and the file again changes nothing
+    assert store.query("SELECT COUNT(*) FROM transactions")[0][0] == 1
+
+
+def test_retyping_a_transfer_keeps_repeats_and_other_sources_apart(store: Store):
+    old = TransactionRow(ACCT, "2026-11-06", "other", None, None, None, 4000.0, None, "OTHER", "plaid")
+    frozen = TransactionRow(ACCT, "2026-11-06", "other", None, None, None, -600.0, None, "TRANSFER", "snaptrade")
+    assert store.write_transactions([old, old, frozen]) == 3       # two identical rows that day, and another feed's
+    new = TransactionRow(ACCT, "2026-11-06", "transfer", None, None, None, 4000.0, None, "TRANSFER", "plaid")
+    assert store.write_transactions([new, new]) == 0
+    assert [tuple(r) for r in store.query("SELECT source, type, amount FROM transactions ORDER BY source, id")] == \
+        [("plaid", "transfer", 4000.0), ("plaid", "transfer", 4000.0), ("snaptrade", "other", -600.0)]
+    assert store.query("SELECT COUNT(DISTINCT dedupe_key) FROM transactions")[0][0] == 3
+
+
+def test_a_twin_stored_both_ways_loses_its_other_copy(store: Store):
+    # a warehouse that already took the row under both types (a sync between the two exports): one row is kept
+    old = TransactionRow(ACCT, "2026-11-30", "other", None, None, None, 500.0, None, "OTHER", "plaid")
+    new = TransactionRow(ACCT, "2026-11-30", "transfer", None, None, None, 500.0, None, "TRANSFER", "plaid")
+    assert store.write_transactions([new]) == 1
+    store.conn.execute("INSERT INTO transactions (account_id, trade_date, type, amount, description, source, dedupe_key) "
+                       "SELECT account_id, trade_date, 'other', amount, 'OTHER', source, 'legacy' FROM transactions")
+    from financial_data_collector.adapters.base import dedupe_key
+    store.conn.execute("UPDATE transactions SET dedupe_key = ? WHERE dedupe_key = 'legacy'",
+                       (dedupe_key(ACCT.label, "2026-11-30", "other", None, None, 500.0),))
+    store.conn.commit()
+    assert store.write_transactions([new]) == 0
+    assert [tuple(r) for r in store.query("SELECT type, amount FROM transactions")] == [("transfer", 500.0)]
+
+
+def test_a_stored_contribution_gains_its_tax_year(store: Store):
+    # the export began saying which tax year an IRA contribution is for after some were stored: the tag is added to
+    # the stored row's description (no key reads it), and nothing else about a stored description is rewritten
+    plain = TransactionRow(ROTH, "2026-11-30", "contribution", None, None, None, 2000.0, None, "CONTRIBUTION", "plaid")
+    tagged = TransactionRow(ROTH, "2026-11-30", "contribution", None, None, None, 2000.0, None,
+                            "CONTRIBUTION PRIOR YEAR", "plaid")
+    assert store.write_transactions([plain]) == 1
+    assert store.write_transactions([tagged]) == 0
+    assert store.query("SELECT description FROM transactions")[0][0] == "CONTRIBUTION PRIOR YEAR"
+    assert store.write_transactions([plain]) == 0                  # a file without the tag never takes it away
+    assert store.query("SELECT description FROM transactions")[0][0] == "CONTRIBUTION PRIOR YEAR"
+    other = TransactionRow(ROTH, "2026-12-01", "contribution", None, None, None, 10.0, None, "EFT", "fidelity_csv")
+    renamed = TransactionRow(ROTH, "2026-12-01", "contribution", None, None, None, 10.0, None, "SOMETHING ELSE", "fidelity_csv")
+    assert store.write_transactions([other]) == 1 and store.write_transactions([renamed]) == 0
+    assert store.query("SELECT description FROM transactions WHERE trade_date = '2026-12-01'")[0][0] == "EFT"
 
 
 def test_sync_status_and_recent_runs(store: Store):

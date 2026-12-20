@@ -127,6 +127,12 @@ def seed_concept_map(conn: sqlite3.Connection, csv_path: Path = SEEDS_DIR / "con
     return len(rows)
 
 
+# A period is public the day its headline figures are: the statements come out in one filing, so a lesser line a
+# company first tags in a later year's filing (its comparative column) must not hold the whole period back. A restated
+# or carved-out period moves these three too, and still waits for its own filing.
+TTM_HEADLINES = ("revenue", "net_income", "ocf")
+
+
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
@@ -170,11 +176,12 @@ ORDER BY cik, period_end"""
     # Trailing twelve months, only once the TTM long view exists (migration 0003).
     has_ttm = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'financial_line_items_ttm'").fetchone()
     if has_ttm:
+        headlines = ", ".join(f"'{it}'" for it in TTM_HEADLINES)
         sql = f"""
 CREATE VIEW financials_ttm AS
 WITH base AS (
   SELECT cik, period_end,
-    MAX(available_from) AS available_from,
+    COALESCE(MAX(CASE WHEN line_item IN ({headlines}) THEN available_from END), MAX(available_from)) AS available_from,
 {pivot}
   FROM financial_line_items_ttm
   GROUP BY cik, period_end

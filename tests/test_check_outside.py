@@ -9,7 +9,7 @@ from financial_data_collector import check, config as C
 from financial_data_collector.check import CheckContext, outside
 from financial_data_collector.derive import valuation as V
 from financial_data_collector.http import HttpError
-from financial_data_collector.models import AccountRef, PositionRow, PriceBar, Snapshot
+from financial_data_collector.models import AccountRef, LineItem, PositionRow, PriceBar, Snapshot
 from financial_data_collector.store import Store
 
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
@@ -18,10 +18,10 @@ TOKEN = "tk-secret-12345"
 
 
 class FakeOutside:
-    """Yahoo, as a check sees it. quotes: symbol -> Quote | Exception | None; figs likewise."""
+    """Yahoo, as a check sees it. quotes: symbol -> Quote | Exception | None; figs and years likewise."""
 
-    def __init__(self, quotes=None, figs=None):
-        self.quotes, self.figs, self.asked = quotes or {}, figs or {}, []
+    def __init__(self, quotes=None, figs=None, years=None):
+        self.quotes, self.figs, self.years, self.asked = quotes or {}, figs or {}, years or {}, []
 
     def quote(self, symbol, on):
         self.asked.append(("quote", symbol, on))
@@ -37,6 +37,13 @@ class FakeOutside:
             raise got
         return got
 
+    def annual(self, symbol):
+        self.asked.append(("annual", symbol))
+        got = (self.years or {}).get(symbol)
+        if isinstance(got, Exception):
+            raise got
+        return got
+
 
 @pytest.fixture
 def cfg(tmp_path: Path):
@@ -44,6 +51,7 @@ def cfg(tmp_path: Path):
     Store.open(tmp_path / "data" / "warehouse.db").close()
     c = C.load_config(tmp_path)
     c.tiingo_token = TOKEN
+    c.apca_key_id = c.apca_secret = None        # never the machine's own keys: a test sets fake ones when it wants Alpaca
     return c
 
 
@@ -131,11 +139,19 @@ def test_a_yfinance_bar_against_a_tiingo_close_that_differs_holds(store, cfg):
     assert (h.severity, h.field, h.evidence["source"]) == ("hold", "*", "yfinance")
 
 
-def test_no_tiingo_token_is_info_never_a_hold(store, cfg):
+def _unchecked_warning(found):
+    """The one prices2 warning naming the closes no second source answered (asserting there is exactly one)."""
+    [w] = [f for f in found if f.symbol == "*"]
+    assert (w.check_name, w.field, w.severity) == ("prices2", "close", "warn")
+    assert not [f for f in found if f.severity == "info"]          # no line per symbol any more
+    return w
+
+
+def test_no_second_source_is_the_one_warning_never_a_hold(store, cfg):
     _held(store, close=100.0, source="yfinance")
     cfg.tiingo_token = None
-    [f] = _prices2(store, cfg)
-    assert f.severity == "info" and "no second source" in f.message
+    w = _unchecked_warning(_prices2(store, cfg))
+    assert w.evidence["unchecked"] == ["AAA"] and w.evidence["reason"] == "no tiingo token, no alpaca keys: 1"
 
 
 def test_split_day_compares_split_adjusted(store, cfg):
@@ -173,8 +189,8 @@ def test_a_two_for_one_with_one_side_pre_split_compares_equal(store, cfg):
 
 def test_a_zero_close_is_not_compared_and_says_so(store, cfg):
     _held(store, close=100.0)
-    [f] = _prices2(store, cfg, FakeOutside({"AAA": Q(0.0, DAY)}))
-    assert f.severity == "info" and f.message.startswith("not compared")
+    w = _unchecked_warning(_prices2(store, cfg, FakeOutside({"AAA": Q(0.0, DAY)})))
+    assert w.evidence["unchecked"] == ["AAA"] and w.evidence["why"]["AAA"].startswith("not compared")
 
 
 def test_money_market_and_crypto_are_not_asked(store, cfg):
@@ -193,10 +209,10 @@ def test_a_held_symbol_without_a_final_bar_is_skipped(store, cfg):
 
 
 @pytest.mark.parametrize("answer", [None, RuntimeError("yahoo is down"), Q(100.0, "2026-10-27")])
-def test_outside_failure_is_info_never_hold(store, cfg, answer):
+def test_outside_failure_is_the_warning_never_a_hold(store, cfg, answer):
     _held(store, close=100.0)
     found = _prices2(store, cfg, FakeOutside({"AAA": answer}))
-    assert found and {f.severity for f in found} == {"info"}
+    assert _unchecked_warning(found).evidence["unchecked"] == ["AAA"] and len(found) == 1
 
 
 def test_an_outage_keeps_the_holds_it_could_not_recheck(store, cfg):
@@ -204,7 +220,7 @@ def test_an_outage_keeps_the_holds_it_could_not_recheck(store, cfg):
     [hold] = _prices2(store, cfg, FakeOutside({"AAA": Q(110.0, DAY)}))
     store.check_record("prices2", [hold], "2026-10-28T20:00:00Z")
     found = _prices2(store, cfg, FakeOutside({"AAA": RuntimeError("down")}))
-    assert hold in found and any(f.severity == "info" for f in found)
+    assert hold in found and _unchecked_warning(found).evidence["unchecked"] == ["AAA"]
     store.check_record("prices2", found, "2026-10-29T12:00:00Z")
     assert [r["severity"] for r in store.check_open_findings("prices2") if r["severity"] == "hold"] == ["hold"]
     # and a good answer afterwards clears it
@@ -227,15 +243,16 @@ def test_the_tiingo_token_never_reaches_a_finding(store, cfg):
     def fetch(url, headers=None):
         raise HttpError(0, url, f"boom with Token {TOKEN}")
 
-    [f] = _prices2(store, cfg, fetch=fetch)
-    assert f.severity == "info" and TOKEN not in f.message and TOKEN not in json.dumps(f.evidence)
+    w = _unchecked_warning(_prices2(store, cfg, fetch=fetch))
+    assert TOKEN not in w.message and TOKEN not in json.dumps(w.evidence)
 
 
 def test_one_symbol_failing_does_not_stop_the_next(store, cfg):
     _held(store, "AAA", close=100.0)
     _held(store, "BBB", close=100.0)
     found = _prices2(store, cfg, FakeOutside({"AAA": RuntimeError("x"), "BBB": Q(110.0, DAY)}))
-    assert {(f.symbol, f.severity) for f in found} == {("AAA", "info"), ("BBB", "hold")}
+    assert {(f.symbol, f.severity) for f in found} == {("*", "warn"), ("BBB", "hold")}
+    assert _unchecked_warning(found).evidence["unchecked"] == ["AAA"]
 
 
 def test_pauses_between_outside_calls(store, cfg):
@@ -244,6 +261,180 @@ def test_pauses_between_outside_calls(store, cfg):
     slept = []
     check.CHECKS["prices2"](_ctx(store, cfg, FakeOutside({"AAA": Q(100.0, DAY), "BBB": Q(100.0, DAY)}), sleep=slept.append))
     assert len(slept) == 1
+
+
+ALPACA_ID, ALPACA_SECRET = "pk-alpaca-id-777", "sk-alpaca-secret-999"
+
+
+def _alpaca_bars(closes, day=DAY):
+    """Alpaca's bars page for `closes` (symbol -> close), each a daily bar stamped at New York midnight in UTC."""
+    return json.dumps({"bars": {s: [{"t": f"{day}T04:00:00Z", "o": c, "h": c, "l": c, "c": c, "v": 1000}]
+                                for s, c in closes.items()}, "next_page_token": None}).encode()
+
+
+def _refusing_tiingo(alpaca_closes=None, seen=None):
+    """Tiingo answers 429 to everything; Alpaca answers with `alpaca_closes` (or 503 when None)."""
+    def fetch(url, headers=None):
+        if seen is not None:
+            seen.append((url, headers))
+        if "api.tiingo.com" in url:
+            raise HttpError(429, url)
+        if "data.alpaca.markets" in url:
+            if alpaca_closes is None:
+                raise HttpError(503, url)
+            asked = url.split("symbols=")[1].split("&")[0].replace("%2C", ",").split(",")
+            return _alpaca_bars({s: c for s, c in alpaca_closes.items() if s in asked})
+        raise AssertionError(f"unexpected url {url}")
+    return fetch
+
+
+def test_rate_limit_stops_asking_and_warns_once(store, cfg):
+    for s in ("AAA", "BBB", "CCC"):
+        _held(store, s, close=100.0, source="yfinance")
+    seen = []
+    found = _prices2(store, cfg, fetch=_refusing_tiingo(seen=seen))
+    assert [u for u, _ in seen if "api.tiingo.com" in u] == [
+        f"https://api.tiingo.com/tiingo/daily/AAA/prices?startDate={DAY}&endDate={DAY}"]   # the first 429 ends it
+    [w] = found                                                                           # one finding, not three
+    assert (w.check_name, w.symbol, w.field, w.date_from, w.severity) == ("prices2", "*", "close", DAY, "warn")
+    assert w.evidence["unchecked"] == ["AAA", "BBB", "CCC"]
+    assert w.evidence["reason"] == "tiingo 429, no alpaca keys: 3" and w.evidence["causes"] == {"tiingo 429, no alpaca keys": 3}
+    assert "3 closes" in w.message and TOKEN not in w.message + json.dumps(w.evidence)
+
+
+def test_rate_limit_keeps_the_open_findings_it_could_not_recheck(store, cfg):
+    _held(store, "AAA", close=100.0, source="yfinance")
+    [hold] = _prices2(store, cfg, fetch=_tiingo(110.0))
+    store.check_record("prices2", [hold], "2026-10-28T20:00:00Z")
+    found = _prices2(store, cfg, fetch=_refusing_tiingo())
+    assert hold in found and [f.symbol for f in found if f.severity == "warn"] == ["*"]
+    assert not [f for f in found if f.severity == "info"]
+
+
+def test_alpaca_answers_when_tiingo_refuses(store, cfg):
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    _held(store, "AAA", close=100.0, source="yfinance")
+    _held(store, "BBB", close=100.0, source="yfinance")
+    _held(store, "FUND", close=50.0, source="yfinance", asset_type="mutual_fund")
+    seen = []
+    found = _prices2(store, cfg, fetch=_refusing_tiingo({"AAA": 100.0, "BBB": 110.0}, seen))
+    alpaca = [(u, h) for u, h in seen if "data.alpaca.markets" in u]
+    assert len(alpaca) == 1                                                  # one request for the day's symbols
+    url, headers = alpaca[0]
+    assert url.startswith("https://data.alpaca.markets/v2/stocks/bars?") and "adjustment=raw" in url
+    assert "end=" not in url and f"start={DAY}" in url and "feed=sip" in url   # the collector's own request shape
+    assert "FUND" not in url                                                 # Alpaca has no bars for a mutual fund
+    assert headers == {"APCA-API-KEY-ID": ALPACA_ID, "APCA-API-SECRET-KEY": ALPACA_SECRET}
+    by = {(f.symbol, f.severity): f for f in found}
+    assert set(by) == {("BBB", "hold"), ("*", "warn")}                     # AAA matched; BBB 10% off; FUND unchecked
+    assert by[("BBB", "hold")].evidence["other"] == "alpaca"
+    assert by[("*", "warn")].evidence["unchecked"] == ["FUND"]
+    text = json.dumps([f.message for f in found] + [f.evidence for f in found])
+    assert ALPACA_ID not in text and ALPACA_SECRET not in text
+
+
+def test_alpaca_is_the_second_source_without_a_tiingo_token(store, cfg):
+    cfg.tiingo_token = None
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    _held(store, "AAA", close=100.0, source="yfinance")
+    seen = []
+    assert _prices2(store, cfg, fetch=_refusing_tiingo({"AAA": 100.0}, seen)) == []
+    assert all("api.tiingo.com" not in u for u, _ in seen)
+
+
+def test_alpaca_answers_when_tiingo_has_no_close_yet(store, cfg):
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    _held(store, "AAA", close=100.0, source="yfinance")
+
+    def fetch(url, headers=None):
+        return b"[]" if "api.tiingo.com" in url else _alpaca_bars({"AAA": 108.0})
+
+    [h] = _prices2(store, cfg, fetch=fetch)
+    assert (h.severity, h.evidence["other"]) == ("hold", "alpaca")
+
+
+def test_tiingo_without_the_close_and_no_alpaca_is_in_the_warning(store, cfg):
+    _held(store, "AAA", close=100.0, source="yfinance")
+    _held(store, "BBB", close=100.0, source="yfinance")
+    seen = []
+
+    def fetch(url, headers=None):
+        seen.append(url)
+        return b"[]"
+
+    w = _unchecked_warning(_prices2(store, cfg, fetch=fetch))
+    assert len(seen) == 2                                                    # an empty answer: the next is still asked
+    assert w.evidence["unchecked"] == ["AAA", "BBB"] and f"no close for {DAY}" in w.evidence["why"]["AAA"]
+
+
+def test_tiingo_500_everywhere_and_alpaca_failing_is_one_warning(store, cfg):
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    for s in ("AAA", "BBB", "CCC"):
+        _held(store, s, close=100.0, source="yfinance")
+    seen = []
+
+    def fetch(url, headers=None):
+        seen.append(url)
+        raise HttpError(500 if "api.tiingo.com" in url else 503, url)
+
+    w = _unchecked_warning(_prices2(store, cfg, fetch=fetch))
+    assert len([u for u in seen if "api.tiingo.com" in u]) == 3              # a 500 is per symbol: the next is asked
+    assert w.evidence["unchecked"] == ["AAA", "BBB", "CCC"]
+    assert w.evidence["reason"] == "tiingo 500, alpaca 503: 3"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_tiingo_refusing_the_key_stops_asking_and_warns_once(store, cfg, status):
+    for s in ("AAA", "BBB"):
+        _held(store, s, close=100.0, source="yfinance")
+    seen = []
+
+    def fetch(url, headers=None):
+        seen.append(url)
+        raise HttpError(status, url)
+
+    [w] = _prices2(store, cfg, fetch=fetch)
+    assert len(seen) == 1 and w.symbol == "*" and w.evidence["unchecked"] == ["AAA", "BBB"]
+    assert w.evidence["causes"] == {f"tiingo {status}, no alpaca keys": 2}
+
+
+def test_the_warning_lists_only_the_closes_not_answered(store, cfg):
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    _held(store, "TII", close=100.0, source="tiingo")                       # Yahoo matches
+    _held(store, "YHO", close=100.0, source="tiingo")                       # Yahoo is down for it
+    _held(store, "AAA", close=100.0, source="yfinance")                     # Alpaca matches after Tiingo's 429
+    _held(store, "BBB", close=100.0, source="yfinance")                     # Alpaca has no close for it
+    yahoo = FakeOutside({"TII": Q(100.0, DAY), "YHO": RuntimeError("down")})
+    w = _unchecked_warning(_prices2(store, cfg, yahoo, _refusing_tiingo({"AAA": 100.0})))
+    assert w.evidence["unchecked"] == ["BBB", "YHO"]
+    assert w.evidence["causes"] == {"tiingo 429, alpaca no close": 1, "yahoo error": 1}
+
+
+def test_every_close_compared_is_no_warning_and_clears_the_last(store, cfg):
+    _held(store, "AAA", close=100.0, source="yfinance")
+    found = _prices2(store, cfg, fetch=_refusing_tiingo())
+    store.check_record("prices2", found, "2026-10-28T20:00:00Z")
+    assert [r["symbol"] for r in store.check_open_findings("prices2")] == ["*"]
+    assert _prices2(store, cfg, fetch=_tiingo(100.0)) == []
+    store.check_record("prices2", [], "2026-10-29T12:00:00Z")
+    assert store.check_open_findings("prices2") == []
+
+
+def test_second_source_is_never_the_closes_own(store, cfg):
+    cfg.apca_key_id, cfg.apca_secret = ALPACA_ID, ALPACA_SECRET
+    _held(store, "TII", close=100.0, source="tiingo")
+    _held(store, "YFI", close=100.0, source="yfinance")
+    _held(store, "ALP", close=100.0, source="alpaca")
+    yahoo = FakeOutside({"TII": Q(101.0, DAY), "ALP": Q(101.0, DAY), "YFI": Q(100.0, DAY)})
+    seen = []
+    found = _prices2(store, cfg, yahoo, _refusing_tiingo({"YFI": 101.0, "ALP": 100.0, "TII": 100.0}, seen))
+    assert {a[1] for a in yahoo.asked} == {"TII", "ALP"}                    # never Yahoo for Yahoo's own close
+    asked_alpaca = [u.split("symbols=")[1].split("&")[0] for u, _ in seen if "data.alpaca.markets" in u]
+    assert asked_alpaca == ["YFI"]                                           # never Alpaca for Alpaca's own close
+    assert all("TII" not in u for u, _ in seen)                              # never Tiingo for Tiingo's own close
+    assert {f.symbol for f in found} == {"TII", "YFI", "ALP"}
+    for f in found:
+        assert f.evidence["other"] != f.evidence["source"]
 
 
 # ---- figures -----------------------------------------------------------------------------------------
@@ -567,3 +758,144 @@ def test_a_benchmark_of_a_kind_not_covered_is_not_asked(store, cfg):
     store.mark_benchmarks(["BTC"])
     out = FakeOutside()
     assert _prices2(store, cfg, out) == [] and out.asked == []
+
+
+# ---- annual: the newest annual revenue, net income and operating cash flow against Yahoo's (spec f) ----------
+
+A = outside.AnnualFigures
+CIK, END = "0001045810", "2026-01-25"
+
+
+def _annual_company(store, cik=CIK, symbols=("AAA",), end=END, revenue=100e9, net_income=20e9, ocf=30e9,
+                    held=True, accn=None):
+    for s in symbols:
+        store.upsert_security(s, s, "stock")
+        store.set_security_cik(s, cik, s)
+    if held:
+        _held(store, symbols[0])
+    accn = accn or f"{cik}-26-000001"
+    store.replace_line_items(cik, [
+        LineItem(item, "annual", "", e, int(e[:4]), None, v, "us-gaap:X", e, a)
+        for e, a, vals in ((end, accn, (revenue, net_income, ocf)), ("2025-01-26", f"{cik}-25-000001", (1, 1, 1)))
+        for item, v in zip(("revenue", "net_income", "ocf"), vals) if v is not None])
+
+
+def _annual(store, cfg, out, sleep=None):
+    return check.CHECKS["annual"](_ctx(store, cfg, out, sleep=sleep))
+
+
+def test_annual_warns_over_two_percent(store, cfg):
+    _annual_company(store)
+    out = FakeOutside(years={"AAA": [A(END, "USD", 103e9, 20.2e9, 28.5e9), A("2025-01-26", "USD", 1, 1, 1)]})
+    found = _annual(store, cfg, out)
+    assert [(f.check_name, f.symbol, f.field, f.date_from, f.date_to, f.severity) for f in found] == [
+        ("annual", "AAA", "revenue", END, END, "warn"),                          # 2.9% apart
+        ("annual", "AAA", "ocf", END, END, "warn")]                              # 5.3%; net income 1.0%: quiet
+    rev = found[0]
+    assert (rev.evidence["ours"], rev.evidence["theirs"]) == (100e9, 103e9)
+    assert rev.evidence["accn"] == f"{CIK}-26-000001" and rev.evidence["yahoo_period_end"] == END
+    assert rev.evidence["difference"] == pytest.approx(0.029126, abs=1e-6)
+    assert "100,000,000,000" in rev.message and "103,000,000,000" in rev.message and f"{CIK}-26-000001" in rev.message
+    json.dumps(rev.evidence)
+    assert out.asked == [("annual", "AAA")]
+
+
+def test_annual_never_holds(store, cfg):
+    _annual_company(store)
+    found = _annual(store, cfg, FakeOutside(years={"AAA": [A(END, "USD", 300e9, 1e9, 90e9)]}))
+    assert [f.severity for f in found] == ["warn", "warn", "warn"]
+    rep = check.run_check(cfg, now=NOW, store=store, only=["annual"], fetch=None,
+                          outside=FakeOutside(years={"AAA": [A(END, "USD", 300e9, 1e9, 90e9)]}))
+    assert (rep.holds, rep.warns, rep.errors) == (0, 3, [])
+
+
+def test_annual_matches_within_ten_days(store, cfg):
+    _annual_company(store)
+    near = _annual(store, cfg, FakeOutside(years={"AAA": [A("2026-01-31", "USD", 110e9, 20e9, 30e9)]}))   # 6 days
+    assert [(f.field, f.severity) for f in near] == [("revenue", "warn")]
+    assert near[0].evidence["yahoo_period_end"] == "2026-01-31"
+    far = _annual(store, cfg, FakeOutside(years={"AAA": [A("2026-02-05", "USD", 110e9, 20e9, 30e9),       # 11 days
+                                                         A("2025-01-31", "USD", 1, 1, 1)]}))
+    assert {f.severity for f in far} == {"info"} and [f.field for f in far] == ["revenue", "net_income", "ocf"]
+    assert all((f.date_from, f.date_to) == (END, END) for f in far)
+    assert "2026-02-05" in far[0].message
+
+
+def test_annual_other_currency_is_a_note(store, cfg):
+    """Review Focus 4: a foreign filer. Yahoo states a company's statements in the currency it reports in, ours are
+    stored in dollars; only a dollar filing against dollar statements is compared, anything else is a note."""
+    _annual_company(store)
+    eur = _annual(store, cfg, FakeOutside(years={"AAA": [A(END, "EUR", 300e9, 1e9, 90e9)]}))
+    assert [(f.field, f.severity) for f in eur] == [("revenue", "info"), ("net_income", "info"), ("ocf", "info")]
+    assert "EUR" in eur[0].message and eur[0].evidence["yahoo_currency"] == "EUR"
+    # the filing itself was in euros (converted to dollars here): a dollar figure on Yahoo is not compared either
+    store.conn.execute("INSERT INTO report_facts VALUES (?, 'ifrs-full:Revenue', 'EUR', '2025-01-27', ?, 90e9, 2025, "
+                       "'FY', '20-F', '2026-02-10', ?)", (CIK, END, f"{CIK}-26-000001"))
+    conv = _annual(store, cfg, FakeOutside(years={"AAA": [A(END, "USD", 300e9, 1e9, 90e9)]}))
+    assert {f.severity for f in conv} == {"info"} and conv[0].evidence["filing_currency"] == "EUR"
+    rep = check.run_check(cfg, now=NOW, store=store, only=["annual"], fetch=None,
+                          outside=FakeOutside(years={"AAA": [A(END, "EUR", 300e9, 1e9, 90e9)]}))
+    assert (rep.holds, rep.warns, rep.errors) == (0, 0, [])
+
+
+def test_annual_source_failure_keeps_open_findings(store, cfg):
+    _annual_company(store)
+    first = check.run_check(cfg, now=NOW, store=store, only=["annual"], fetch=None,
+                            outside=FakeOutside(years={"AAA": [A(END, "USD", 110e9, 20e9, 30e9)]}))
+    assert (first.warns, first.errors) == (1, [])
+    later = datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc)
+    for answer in (RuntimeError(f"down, Token {TOKEN}"), None, []):
+        rep = check.run_check(cfg, now=later, store=store, only=["annual"], fetch=None,
+                              outside=FakeOutside(years={"AAA": answer}))
+        assert rep.errors == []
+        open_ = [tuple(r) for r in store.query("SELECT field, severity FROM check_findings WHERE check_name = "
+                                               "'annual' AND cleared_at IS NULL ORDER BY severity, field")]
+        assert ("revenue", "warn") in open_                                      # not asked is not cleared
+        assert all(TOKEN not in r[0] for r in store.query("SELECT message FROM check_findings"))
+    found = _annual(store, cfg, FakeOutside(years={"AAA": RuntimeError("down")}))
+    assert [(f.field, f.severity) for f in found] == [("revenue", "warn")]       # the kept warning takes the info's key
+
+
+def test_annual_only_own_names_once_per_company_with_a_pause(store, cfg):
+    _annual_company(store, symbols=("CCC", "CCD"), cik="0000000004")   # two share classes, one CIK
+    _annual_company(store, symbols=("BBB",), cik="0000000002")
+    _annual_company(store, symbols=("ZZZ",), cik="0000000003", held=False)      # not own: never asked
+    pauses = []
+    years = [A(END, "USD", 110e9, 20e9, 30e9)]
+    out = FakeOutside(years={"CCC": years, "BBB": years})
+    found = _annual(store, cfg, out, sleep=pauses.append)
+    assert sorted(out.asked) == [("annual", "BBB"), ("annual", "CCC")] and len(pauses) == 1
+    assert sorted(f.symbol for f in found) == ["BBB", "CCC", "CCD"]
+
+
+def test_annual_with_no_statements_is_not_asked(store, cfg):
+    _held(store, "AAA")
+    out = FakeOutside()
+    assert _annual(store, cfg, out) == [] and out.asked == []
+
+
+def test_yahoo_annual_reads_the_statements_and_currency(monkeypatch):
+    import pandas as pd
+    cols = pd.DatetimeIndex(["2025-01-31", "2026-01-31"])
+    income = pd.DataFrame([[90.0, 100.0], [9.0, float("nan")]], columns=cols, index=["Total Revenue", "Net Income"])
+    cash = pd.DataFrame([[12.0, 13.0]], columns=cols, index=["Operating Cash Flow"])
+    calls = _fake_yfinance(monkeypatch, info={"financialCurrency": "TWD"})
+    import sys
+    sys.modules["yfinance"].Ticker.income_stmt = income
+    sys.modules["yfinance"].Ticker.cashflow = cash
+    assert outside.YahooSource().annual("BRK.B") == [A("2026-01-31", "TWD", 100.0, None, 13.0),
+                                                     A("2025-01-31", "TWD", 90.0, 9.0, 12.0)]
+    assert ("Ticker", "BRK-B") in calls
+    _fake_yfinance(monkeypatch, info=None)                                    # no statements: an empty answer
+    sys.modules["yfinance"].Ticker.income_stmt = pd.DataFrame()
+    sys.modules["yfinance"].Ticker.cashflow = None
+    assert outside.YahooSource().annual("AAA") == []
+
+
+def test_the_lazy_source_passes_annual_through(monkeypatch):
+    class Stub:
+        def annual(self, symbol):
+            return [symbol]
+
+    monkeypatch.setattr(outside, "default_source", lambda: Stub())
+    assert check._LazyOutside().annual("AAA") == ["AAA"]

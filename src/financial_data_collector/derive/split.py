@@ -9,17 +9,27 @@ target gap and band, inside every band top, sleeve max and cap. Those are pure: 
 named in config `[allocation.accounts]` it reads the waiting cash, the targets file and the scores (through Store
 reads) and opens, replaces or closes that account's proposal. Proposals are a record: a run only adds one or closes
 one, never rewrites an open one, and a run with the same cash writes nothing. A proposal, never an order.
+
+A name whose exit stands (his recorded decision to sell out, read by `exits.read_exits` from the investing folder's
+research status files) gets nothing new: no line, a note `exiting`, and `exiting` as its gate in allocation_targets.
+A name he holds, or trims, after a broken review (`exits.Exits.held`: reviews together, investing 2026-12-13) gets
+nothing new either until a later review clears it: no line, a note `held`, and `held` as its gate, after `exiting`.
+That gate is also how a reader counting names against the limit of held names leaves it out: the collector reads no
+limit and counts none (the investing repo's enroll step and Claude OS do).
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Iterable
 
-from ..models import FUND_TYPES, AllocationProposal, HoldingBandRow, SplitLine, TargetEntry, TargetRow, Targets
+from ..models import (FUND_TYPES, AllocationProposal, HoldingBandRow, SellFactRow, SplitLine, TargetEntry, TargetRow,
+                      Targets)
 from ..symbols import is_money_market
 from . import sources, week
+from .exits import NO_FOLDER, NOT_A_RECORD, UNREADABLE, Exits, folder_missing, read_exits
+from .scores import NOT_COMPUTED
 from .targets import read_look_through, read_targets
 
 if TYPE_CHECKING:
@@ -60,9 +70,27 @@ def holding_band(rows: list[dict], is_fund: bool) -> tuple[str, tuple[str, ...],
     `no_history:<m>`, `missing:<m>`), then the verdict codes. The rows returned are the counted primary rows, plus the
     two quality rows when they changed or qualified the result. No code holds a comma (a line's reasons are stored
     comma-joined): `cheap_by:` / `premium_by:` join their metrics with `+` (`cheap_by:pe+p_fcf`).
+
+    A company whose `p_fcf` row is `unsupported` because trailing free cash flow is not positive can never read cheap:
+    a vote that would be `cheap` is `usual` with `fcf_not_positive` in place of `cheap_by:` (before the quality rows are
+    looked at), any other result keeps its codes and gains `fcf_not_positive` last; the `p_fcf` row joins the rows
+    returned either way. A missing free cash flow figure is not that: it says nothing and blocks nothing.
     """
     primary = PRIMARY_FUND if is_fund else PRIMARY_COMPANY
     by_metric = {r["metric"]: r for r in rows}
+    fcf = by_metric.get("p_fcf")
+    negative_fcf = (not is_fund and fcf is not None and fcf.get("status") == "unsupported"
+                    and fcf.get("status_reason") == NOT_COMPUTED["p_fcf"])
+    if negative_fcf:
+        band, reasons, deciding = _holding_band(by_metric, primary, is_fund, True)
+        return band, reasons + ("fcf_not_positive",), deciding + (fcf,)
+    return _holding_band(by_metric, primary, is_fund, False)
+
+
+def _holding_band(by_metric: dict[str, dict], primary: tuple[str, ...], is_fund: bool, negative_fcf: bool
+                  ) -> tuple[str, tuple[str, ...], tuple[dict, ...]]:
+    """`holding_band`'s vote. With `negative_fcf`, a cheap vote stops at `usual` without its own `cheap_by:` code
+    (the caller adds `fcf_not_positive`) and the quality rows are not read."""
     reasons: list[str] = []
     counted: list[tuple[str, dict]] = []
     for metric in primary:
@@ -86,6 +114,8 @@ def holding_band(rows: list[dict], is_fund: bool) -> tuple[str, tuple[str, ...],
         reasons.append("premium_by:" + "+".join(premium))
         return "premium", tuple(reasons), deciding
     if not premium and 2 * len(cheap) > n:
+        if negative_fcf:
+            return "usual", tuple(reasons), deciding
         if is_fund:
             reasons.append("cheap_by:" + "+".join(cheap))
             return "cheap", tuple(reasons), deciding
@@ -110,6 +140,56 @@ def holding_band(rows: list[dict], is_fund: bool) -> tuple[str, tuple[str, ...],
 TOL = 0.005               # dollars: a top, a room or a remainder this close to zero is reached
 _FLOOR_EPS = 1e-6         # a share of 149.9999999 dollars is 150 whole dollars, not 149
 _FILL_RULES = ("trades", "contributions")
+
+# D3 (opportunity system spec 2026-11-15), for gated entries only: an entry the targets file gives any of `tier`,
+# `conviction`, `audited`, `reviewed`. An entry with none of them splits exactly as it did before D3.
+REVIEW_DAYS = 14          # an earnings report after `reviewed` and more than this many days old bars new money
+NAME_WEEK_CAP = 0.01      # new money to one name in a rolling 7 days: at most this share of the account's base
+CAP_WINDOW_DAYS = 7       # that rolling window: the days up to and including the cash date, the 7th day back excluded
+# Stock lifecycle spec 2026-11-18, section 9: `exiting` comes first and is the one code that is not D3's. It bars any
+# entry of the name, with gate fields or without, in whichever account it is filed.
+# Reviews together (investing, 2026-12-13): `held`, his hold or trim after a broken review, comes next, and also bars any
+# entry of the name until a later review clears it.
+GATE_CODES = ("exiting", "held", "not_audited", "low_conviction", "review_overdue")
+_GOOD_CONVICTION = ("medium", "high")
+
+
+def reported_after_review(reviewed: str | None, reports: Iterable[str], day: str) -> str | None:
+    """The newest earnings report date after `reviewed` (any, when None) and on or before `day`; None for none. Dates
+    are ISO strings and compare as such: a report on the `reviewed` day itself is not after it."""
+    after = [r for r in reports if (reviewed is None or r > reviewed) and r <= day]
+    return max(after) if after else None
+
+
+def review_overdue(reviewed: str | None, reports: Iterable[str], day: str) -> bool:
+    """Some earnings report dated after `reviewed` (any, when None) and more than REVIEW_DAYS days before `day`: a
+    report exactly 14 days old is not overdue, 15 days is; a report on the `reviewed` day, or still ahead of `day`, is
+    never overdue."""
+    cutoff = (date.fromisoformat(day) - timedelta(days=REVIEW_DAYS)).isoformat()
+    return any((reviewed is None or r > reviewed) and r < cutoff for r in reports)
+
+
+def entry_gate(e: TargetEntry, reports: Iterable[str], day: str | None, exiting: bool = False,
+               held: bool = False) -> str | None:
+    """Why an entry gets no new money, the first of GATE_CODES that holds: `exiting` (the name's exit stands: his
+    recorded decision to sell out, which bars an entry with no gate field too), then, for a gated entry only,
+    `not_audited` (no `audited` date), `low_conviction` (conviction not `medium` or `high`, including one that did not
+    read), `review_overdue` (only when `day` is given; `reports` are the name's earnings report dates). None for a
+    clear entry, and for an ungated one whose name is not exiting. `held` (he holds or trims the name after a broken
+    review, not yet cleared) comes after `exiting` and bars an ungated entry too."""
+    if exiting:
+        return "exiting"
+    if held:
+        return "held"
+    if not e.gated:
+        return None
+    if e.audited is None:
+        return "not_audited"
+    if e.conviction not in _GOOD_CONVICTION:
+        return "low_conviction"
+    if day is not None and review_overdue(e.reviewed, reports, day):
+        return "review_overdue"
+    return None
 
 
 @dataclass(frozen=True)
@@ -217,11 +297,16 @@ def cap_used(household: Household, name: str) -> float:
 class _Line:
     symbol: str
     gap: float
-    top: float
+    top: float                 # the line's whole room: today's top; a gated line's add + build room
     band: str
     tilt: float
-    weight: float
+    weight: float              # the first fill's weight: gap x tilt
     reasons: list[str]
+    gated: bool = False
+    add: float = 0.0           # gated: room to its target, inside the weekly cap (the first fill)
+    build: float = 0.0         # gated and cheap: room past its target to its maximum, inside the cap (the second fill)
+    cap: float = 0.0           # gated: the weekly cap left for the name, NAME_WEEK_CAP x base less this week's purchases
+    bound: str | None = None   # gated: what its whole room stops at (weekly_cap | at_target | band_top)
 
 
 @dataclass(frozen=True)
@@ -358,19 +443,58 @@ def entry_gap(e: TargetEntry, base: float, held: dict[str, float], household: Ho
 
 
 def destinations(account: str, base: float, held: dict[str, float], household: Household, targets: Targets,
-                 bands: dict[str, tuple[str, tuple[str, ...]]]) -> list[tuple[str, float, str, tuple[str, ...]]]:
+                 bands: dict[str, tuple[str, tuple[str, ...]]], *, day: str | None = None,
+                 reports: dict[str, tuple[str, ...]] | None = None, bought: dict[str, float] | None = None,
+                 exiting: frozenset[str] = frozenset(),
+                 held_after: frozenset[str] = frozenset()) -> list[tuple[str, float, str, tuple[str, ...]]]:
     """The entries plan_split could give money to (symbol, gap, band, band reasons), in entry order: not `hold`, a
-    known rule, short of target. A symbol without a band is `usual` with no reasons."""
+    known rule, not exiting, short of target; a gated entry also past its gates with room inside its weekly cap (a
+    cheap one past its target, with build room only, has gap 0). A symbol without a band is `usual` with no reasons.
+    `day`, `reports`, `bought` and `exiting` as plan_split takes them."""
     _, _, lines = _candidates(account, base, held, household, targets, bands, {"cheap": 1.0, "usual": 1.0,
-                                                                                "premium": 1.0})
+                                                                                "premium": 1.0},
+                              day=day, reports=reports, bought=bought, exiting=exiting, held_after=held_after)
     return [(s, line.gap, line.band, bands.get(s, ("usual", ()))[1]) for s, line in lines.items()]
 
 
+def _gated_line(e: TargetEntry, g: EntryGap, band: str, base: float, bought: dict[str, float]
+                ) -> tuple[str | None, tuple[float, float, float, str | None]]:
+    """D3 for a gated entry past its gates: (why it gets no line, None when it may get one) and its add room, build
+    room, weekly cap and bound. Over its maximum -> `over_max`; premium -> `premium`; at or over its target and not
+    cheap -> `at_or_over_target`; no room left inside the weekly cap -> `weekly_cap`. Add room: to its target, inside
+    the cap; build room (cheap only): from its target to its maximum, inside what the cap leaves. A purchase is never
+    counted below zero."""
+    if g.top <= TOL:
+        return "over_max", (0.0, 0.0, 0.0, None)
+    if band == "premium":
+        return "premium", (0.0, 0.0, 0.0, None)
+    cheap = band == "cheap"
+    if g.short <= TOL and not cheap:
+        return "at_or_over_target", (0.0, 0.0, 0.0, None)
+    cap = NAME_WEEK_CAP * base - max(0.0, float(bought.get(e.symbol, 0.0)))
+    add = max(0.0, min(g.short, cap))
+    build = max(0.0, min(g.top - g.short, cap - add)) if cheap else 0.0
+    uncapped = g.top if cheap else g.short          # its whole room were there no cap
+    if cap < uncapped:
+        bound = "weekly_cap"
+    else:
+        bound = "at_target" if build <= TOL else "band_top"
+    if add <= TOL and build <= TOL:
+        # No room: the cap took it, or (cheap, within a cent of its maximum) the maximum did.
+        return ("weekly_cap" if bound == "weekly_cap" else "over_max"), (0.0, 0.0, cap, None)
+    return None, (add, build, cap, bound)
+
+
 def _candidates(account: str, base: float, held: dict[str, float], household: Household, targets: Targets,
-                bands: dict[str, tuple[str, tuple[str, ...]]], tilt: dict[str, float]
+                bands: dict[str, tuple[str, tuple[str, ...]]], tilt: dict[str, float], *, day: str | None = None,
+                reports: dict[str, tuple[str, ...]] | None = None, bought: dict[str, float] | None = None,
+                exiting: frozenset[str] = frozenset(), held_after: frozenset[str] = frozenset()
                 ) -> tuple[list[TargetEntry], dict[int, str], dict[str, _Line]]:
     """The account's entries, why each that gets no line was left out (by entry index), and the lines that may get
-    money (by symbol, in entry order)."""
+    money (by symbol, in entry order). An ungated entry whose name is not exiting is read exactly as before D3; a
+    gated one meets its gates (`entry_gate`) and `_gated_line`. A name in `exiting` gets no line, gated or not."""
+    reports = reports or {}
+    bought = bought or {}
     entries = _account_entries(account, targets)
     on_hold = {e.symbol for e in entries if e.rule == "hold"}      # any hold entry of a name in this account wins
     reason_of: dict[int, str] = {}
@@ -388,12 +512,22 @@ def _candidates(account: str, base: float, held: dict[str, float], household: Ho
         if e.rule not in _FILL_RULES:
             reason_of[i] = "unknown_rule"
             continue
+        gate = entry_gate(e, reports.get(s, ()), day, s in exiting, s in held_after)   # None: ungated, not barred
+        if gate is not None:
+            reason_of[i] = gate
+            continue
         g = entry_gap(e, base, held, household)
         if g is None:
             reason_of[i] = "no_look_through"
             continue
         gap, top = g.short, g.top
-        if gap <= TOL:
+        rooms = None
+        if e.gated:
+            why, rooms = _gated_line(e, g, bands[s][0] if s in bands else "usual", base, bought)
+            if why is not None:
+                reason_of[i] = why
+                continue
+        elif gap <= TOL:
             reason_of[i] = "at_or_over_target"
             continue
         reasons: list[str] = []
@@ -409,13 +543,58 @@ def _candidates(account: str, base: float, held: dict[str, float], household: Ho
         if s in household.untyped:
             reasons.append("type_unknown")
         factor = float(tilt[band])
-        lines[s] = _Line(s, gap, top, band, factor, gap * factor, reasons)
+        if rooms is None:
+            lines[s] = _Line(s, gap, top, band, factor, gap * factor, reasons)
+        else:
+            add, build, cap, bound = rooms
+            lines[s] = _Line(s, gap, add + build, band, factor, gap * factor, reasons, True, add, build, cap, bound)
     return entries, reason_of, lines
+
+
+def _two_fills(cash: float, lines: dict[str, _Line], groups: list[_Group]
+               ) -> tuple[dict[str, float], dict[str, list[str]], set[str]]:
+    """Adds, then builds (Ruling 5). The first fill shares `cash` over every line by gap x tilt, an ungated line to its
+    top and a gated one to its add room (a gated line with none is left out); the second shares what is left over the
+    gated lines with build room, by build room x tilt, each group's room less what the first fill used. Returns each
+    line's dollars (the sum, not yet rounded, by symbol in sorted order), what stopped each line, and the lines the
+    second fill gave money (`build`). An ungated line's stops are the first fill's, as before D3; a gated line's are
+    decided once, from its whole room: the group codes of either fill, then its bound when it reached that room
+    (the `band_top` mark `_fill` gives a line at its add room or its build room does not carry over)."""
+    first = {s: (replace(line, top=line.add) if line.gated else line) for s, line in lines.items()
+             if not line.gated or line.add > TOL}
+    x1, s1 = _fill(cash, first, groups)
+    builds = {s: replace(line, top=line.build, weight=line.build * line.tilt) for s, line in lines.items()
+              if line.gated and line.build > TOL}
+    x2: dict[str, float] = {}
+    s2: dict[str, list[str]] = {}
+    if builds:
+        rest = [_Group(g.code, max(g.room - g.used(x1), 0.0), g.coef) for g in groups]
+        x2, s2 = _fill(cash - sum(x1.values()), builds, rest)
+    x = {s: x1.get(s, 0.0) + x2.get(s, 0.0) for s in sorted(lines)}
+    stops: dict[str, list[str]] = {}
+    built: set[str] = set()
+    for s in sorted(lines):
+        line = lines[s]
+        if not line.gated:
+            stops[s] = s1[s]
+            continue
+        codes: list[str] = []
+        for code in s1.get(s, []) + s2.get(s, []):
+            if code != "band_top" and code not in codes:
+                codes.append(code)
+        if line.top - x[s] <= TOL and line.bound is not None:
+            codes.append(line.bound)
+        stops[s] = codes
+        if x2.get(s, 0.0) > TOL:
+            built.add(s)
+    return x, stops, built
 
 
 def plan_split(account: str, cash: float, base: float, held: dict[str, float], household: Household,
                targets: Targets, bands: dict[str, tuple[str, tuple[str, ...]]], tilt: dict[str, float],
-               min_line: int) -> SplitPlan:
+               min_line: int, *, day: str | None = None, reports: dict[str, tuple[str, ...]] | None = None,
+               bought: dict[str, float] | None = None, exiting: frozenset[str] = frozenset(),
+               held_after: frozenset[str] = frozenset()) -> SplitPlan:
     """Split `cash` waiting in `account` across its target entries, in whole dollars.
 
     account: the targets file's account name (`brokerage` also takes every `pct_of_brokerage` entry). base: the
@@ -430,11 +609,34 @@ def plan_split(account: str, cash: float, base: float, held: dict[str, float], h
     a duplicate that says otherwise. A name in `household.untyped` says `type_unknown`. Never
     more than the cash, never a `hold` or unknown-rule entry. With no cash (0.005 or less) every entry that could
     have had money is noted `no_cash`.
+
+    D3, for a gated entry only (`TargetEntry.gated`; an entry with no gate field splits exactly as above, whatever
+    `day`, `reports` and `bought` say). day: the split's day (the cash date); None skips the review check. reports:
+    {symbol: earnings report dates}. bought: {symbol: dollars this account already put into the name in the 7 days
+    ending `day`}. After `duplicate`, `hold` and `unknown_rule`, a gated entry gets no line, and a note, when
+    `entry_gate` bars it (`not_audited`, `low_conviction`, `review_overdue`), when it is at or past its maximum
+    (`over_max`), premium (`premium`: nothing, not a half-tilt line), at or over its target and not cheap
+    (`at_or_over_target`), or out of room inside its weekly cap (`weekly_cap`): NAME_WEEK_CAP x `base` less `bought`.
+    Its add room is its gap to target inside the cap; a cheap one also has build room, from its target to its maximum
+    inside what the cap leaves. Two fills (`_two_fills`): every add first (gap x tilt), then the builds share what is
+    left (build room x tilt); proportional, never strictly one name at a time. Its reasons: its band's codes, `build`
+    when the second fill gave it money, then what stopped it (`weekly_cap` when the cap set its room, `at_target`
+    with no build room at its target, `band_top` at its maximum, or a group's code), then `folded`.
+
+    exiting: the names whose exit stands (`exits.Exits.exiting`). After `duplicate`, `hold` and `unknown_rule`, and
+    before every D3 gate, any entry of such a name, gated or not, gets no line and the note `exiting`: its share of the
+    cash goes to the other lines as far as their room allows, and the rest waits. What it holds still counts where
+    holdings count (the base, a sleeve's room, a cap). With no name exiting the split is exactly what it was.
+
+    held_after: the names he holds or trims after a broken review (`exits.Exits.held`), read the same way right after
+    `exiting`, with the note `held`. With no name held the split is exactly what it was.
     """
     cash_in = max(float(cash), 0.0)
-    entries, reason_of, lines = _candidates(account, base, held, household, targets, bands, tilt)
+    entries, reason_of, lines = _candidates(account, base, held, household, targets, bands, tilt,
+                                            day=day, reports=reports, bought=bought, exiting=exiting,
+                                            held_after=held_after)
     groups = _groups(account, base, held, household, targets, lines)
-    x, stops = _fill(cash_in, lines, groups)
+    x, stops, built = _two_fills(cash_in, lines, groups)
 
     # Whole dollars; lines under the minimum go and their dollars fold into the largest line within its room.
     floors = {s: int(math.floor(x[s] + _FLOOR_EPS)) for s in sorted(lines)}
@@ -470,7 +672,7 @@ def plan_split(account: str, cash: float, base: float, held: dict[str, float], h
     out = []
     for s in kept:
         line = lines[s]
-        reasons = line.reasons + stops[s] + (["folded"] if s == folded else [])
+        reasons = line.reasons + (["build"] if s in built else []) + stops[s] + (["folded"] if s == folded else [])
         out.append(SplitLine(s, dollars[s], round(line.gap, 2), line.band, line.tilt, tuple(reasons)))
     out.sort(key=lambda line: (-line.dollars, line.symbol))
 
@@ -565,17 +767,20 @@ def _held_in(positions: list[dict], label: str) -> dict[str, float]:
 
 
 _NOT_KNOWN = ("one_metric", "no_metrics")
+NO_EXITS = Exits({}, frozenset(), ())
 
 
 def _new_proposal(store: Store, cfg: Config, key: str, label: str, cash_date: str, cash: float, targets: Targets,
                   household: Household, positions: list[dict], fund_symbols: frozenset[str],
                   extra_notes: list[dict], account_type: str | None = None,
-                  waiting_since: str | None = None) -> AllocationProposal:
+                  waiting_since: str | None = None, exits: Exits = NO_EXITS) -> AllocationProposal:
     """One account's proposal for `cash`: the week score of its destinations (`week.week_score`; `waiting_since` is
     the cash date held-back money has waited from, None for none) decides the fraction of the cash that is split, then
     plan_split over its own positions, the household and the bands from its entries' scores, with every line's sources
     (its targets entry, the score rows that decided its band, its tilt) and the proposal's (the cash row, the targets
-    file, the score's settings and the drops it counted). What the fraction leaves waits."""
+    file, the score's settings and the drops it counted). What the fraction leaves waits. A name whose exit stands in
+    `exits` is no destination and gets no line; what could not be read of the exit of a name this account has an entry
+    for is a note (`exits: <symbol>: <what>`), like the targets file's own problems."""
     alloc = cfg.allocation
     held = _held_in(positions, label)
     base = sum(held.values()) + cash
@@ -592,7 +797,14 @@ def _new_proposal(store: Store, cfg: Config, key: str, label: str, cash_date: st
             band, reasons, rows = holding_band(rows_of[s], s in fund_symbols)
             bands[s], deciding[s] = (band, reasons), rows
 
-    dests = destinations(key, base, held, household, targets, bands)
+    # D3's inputs: each name's report dates, and what this account put into each in the 7 days ending on the cash date.
+    reports = store.split_report_dates(symbols)
+    week_start = (date.fromisoformat(cash_date) - timedelta(days=CAP_WINDOW_DAYS)).isoformat()
+    bought = store.split_bought_between(label, week_start, cash_date)
+
+    exiting, held_after = exits.exiting, exits.held
+    dests = destinations(key, base, held, household, targets, bands, day=cash_date, reports=reports, bought=bought,
+                         exiting=exiting, held_after=held_after)
     drops = store.split_drops([d[0] for d in dests], cash_date, week.DROP_DAYS)
     week_dests = [week.Destination(s, gap, band, s in bands and not any(r in _NOT_KNOWN for r in reasons),
                                    week.unexplained_drop(drops.get(s, []), cash_date))
@@ -601,7 +813,8 @@ def _new_proposal(store: Store, cfg: Config, key: str, label: str, cash_date: st
     weeks = (date.fromisoformat(cash_date) - date.fromisoformat(since)).days // 7
     ws = week.week_score(week_dests, weeks_waited=weeks, go_from=alloc.go_from, half_from=alloc.half_from,
                          max_wait_weeks=alloc.max_wait_weeks)
-    plan = plan_split(key, cash * ws.fraction, base, held, household, targets, bands, alloc.tilt, alloc.min_line)
+    plan = plan_split(key, cash * ws.fraction, base, held, household, targets, bands, alloc.tilt, alloc.min_line,
+                      day=cash_date, reports=reports, bought=bought, exiting=exiting, held_after=held_after)
     plan_notes = list(plan.notes)
     if ws.fraction == 0:                # nothing is split this week: an entry's "no cash" is that the week holds on
         plan_notes = [dict(n, reason="waits_this_week") if n["reason"] == "no_cash" else n for n in plan_notes]
@@ -615,6 +828,7 @@ def _new_proposal(store: Store, cfg: Config, key: str, label: str, cash_date: st
         src.append(sources.config(f"[allocation] tilt.{line.band}", line.tilt))
         line_sources.append(tuple(src))
     notes = (plan_notes + [{"symbol": None, "reason": f"targets: {p}"} for p in targets.problems]
+             + [{"symbol": None, "reason": f"exits: {s}: {what}"} for s, what in exits.problems if s in entry_of]
              + extra_notes)
     proposal_sources = [sources.derived("cash_balances", key, cash_date),
                          sources.feed(targets.file_name, targets.last_revised, key)]
@@ -627,7 +841,7 @@ def _new_proposal(store: Store, cfg: Config, key: str, label: str, cash_date: st
     waits = round(cash - placed, 2)
     return AllocationProposal(key, cash_date, cash, placed, waits, plan.lines, tuple(line_sources),
                               tuple(notes), tuple(proposal_sources), account_type, ws.score, ws.verdict, ws.fraction,
-                              ws.parts, weeks, ws.forced, since if ws.fraction < 1 else None)
+                              ws.parts, weeks, ws.forced, since if ws.fraction < 1 else None, RULES_VERSION)
 
 
 _STAYS_OPEN = "; its open proposal stays open"
@@ -639,10 +853,52 @@ def _untyped(asset_type: str | None) -> bool:
 
 
 RESCORE_DAYS = 7                  # a proposal that held money back is scored again once its cash date is this old
+# The version of the rules that make a proposal (plan_split, the gates, the week score), stamped on each one written.
+# Raise it whenever a change would split the same cash differently: an open proposal stamped older (or not stamped at
+# all, as one written before migration 0033) is then made again for the same cash on the next run.
+# It is also stamped on every band_history_raw row (derive/band_history.py), a permanent record of each day's band, as
+# the only version of the rules that make a band. So raise it, too, whenever `holding_band` or the scores' band /
+# percentile rule (derive/scores.py) changes, even when no cash would be split differently: a recorded band can then
+# be told from one made under the rules before. (The owner's [engine] thresholds need no raise: each band row stores
+# cheap_percentile, premium_percentile and history_years itself.)
+# The exit rule (a name whose exit stands gets no line) needed no raise: no proposal made before it could have read
+# an exit, the rule changes no band, and an open proposal an exit decision moves under is made again by its own test
+# (`_exits_moved`), each time one is decided or taken back, which a version stamp could not do.
+RULES_VERSION = 1
 
 
 def _held_back(p: dict | None) -> bool:
     return p is not None and p.get("fraction") is not None and p["fraction"] < 1
+
+
+def _older_rules(p: dict) -> bool:
+    """An open proposal made under older rules than RULES_VERSION (no stamp counts as older)."""
+    return p.get("rules_version") is None or p["rules_version"] < RULES_VERSION
+
+
+def _exits_moved(p: dict, exits: Exits) -> bool:
+    """An open proposal his exit decisions have moved under: it has a line to a name whose exit now stands, or it
+    left a name out as `exiting` whose status file was read this run and shows no standing exit (he took it back, or
+    `close` archived it). A name whose state is not known this run (no investing folder, no status file, a file that
+    cannot be read) moves nothing: an exit is taken as lifted only when a file says so."""
+    barred = {"exiting": exits.exiting, "held": exits.held}     # a hold after a broken review moves it the same way
+    if any(line.get("symbol") in names for line in p.get("lines") or () for names in barred.values()):
+        return True
+    return any(isinstance(n, dict) and n.get("reason") in barred and n.get("symbol") in exits.known
+               and n.get("symbol") not in barred[n["reason"]] for n in p.get("notes") or ())
+
+
+def _exit_notes(exits: Exits, missing: bool = False) -> list[str]:
+    """The step's notes on what could not be read of the exits: counts only, never a name or a path. `missing`: the
+    investing folder config.toml names is not there, so no exit was read at all (`exits.folder_missing`)."""
+    unread = sum(1 for _, what in exits.problems if what in (UNREADABLE, NOT_A_RECORD))
+    odd = len(exits.problems) - unread
+    notes = [f"exits: {NO_FOLDER}"] if missing else []
+    if unread:
+        notes.append(f"exits: {unread} status file{'' if unread == 1 else 's'} not read")
+    if odd:
+        notes.append(f"exits: {odd} exit record{'' if odd == 1 else 's'} not as written")
+    return notes
 
 
 def _week_turned(current: dict, cash_date: str) -> bool:
@@ -661,7 +917,8 @@ def _waiting_since(prev: dict | None, left: float | None, min_new: float) -> str
 
 @dataclass(frozen=True)
 class _State:
-    """The warehouse as the split reads it this run: positions, cash rows, the household and which symbols are funds."""
+    """The warehouse as the split reads it this run: positions, cash rows, the household and which symbols are funds;
+    and his exit decisions as the investing folder's status files hold them (`exits`)."""
     positions: list[dict]
     cash_rows: dict[str, tuple[str, float]]
     kept: list[dict]
@@ -671,6 +928,7 @@ class _State:
     types: dict[str, str]
     funds: frozenset[str]
     household: Household
+    exits: Exits = NO_EXITS
 
 
 def _state(store: Store, cfg: Config, targets: Targets | None) -> _State:
@@ -688,7 +946,8 @@ def _state(store: Store, cfg: Config, targets: Targets | None) -> _State:
                       if types.get(s) in FUND_TYPES or (s in look_through and _untyped(types.get(s))))
     untyped = frozenset(s for s in symbols if _untyped(types.get(s)) and s not in look_through)
     household = household_of(kept, kept_cash, look_through, funds | untyped, untyped)
-    return _State(positions, cash_rows, kept, kept_cash, n_left_out, n_stale_cash, types, funds, household)
+    return _State(positions, cash_rows, kept, kept_cash, n_left_out, n_stale_cash, types, funds, household,
+                  read_exits(cfg.investing_dir))
 
 
 def _score_sources(symbol: str, rows: Iterable[dict]) -> tuple[dict, ...]:
@@ -696,9 +955,19 @@ def _score_sources(symbol: str, rows: Iterable[dict]) -> tuple[dict, ...]:
                  for r in rows)
 
 
+def band_counts(band: str, rows: Iterable[dict], is_fund: bool) -> tuple[int, int]:
+    """(primary rows among `rows` whose own band is `band`, primary rows among `rows` that counted): a primary row
+    counts when it is `ok` with a band, as `holding_band` counts it. `rows` is what `holding_band` returned as
+    deciding; the quality rows and a `p_fcf` row that did not count are not primary rows that counted."""
+    primary = PRIMARY_FUND if is_fund else PRIMARY_COMPANY
+    counted = [r for r in rows if r["metric"] in primary and r.get("status") == "ok" and r.get("band") is not None]
+    return sum(1 for r in counted if r["band"] == band), len(counted)
+
+
 def band_rows(store: Store, symbols: list[str], funds: frozenset[str]) -> list[HoldingBandRow]:
     """holding_band of each symbol from its valuation_scores rows (holds applied), at its newest score date; a symbol
-    with no score row is `usual` / `no_scores`."""
+    with no score row is `usual` / `no_scores`. `agreed` / `counted` are `band_counts` of the deciding rows; for a
+    company, the two quality values are those rows' values when `ok`."""
     rows_of = store.split_scores(symbols)
     out = []
     for s in symbols:
@@ -706,19 +975,33 @@ def band_rows(store: Store, symbols: list[str], funds: frozenset[str]) -> list[H
         if not rows:
             out.append(HoldingBandRow(s, None, "usual", ("no_scores",), (), ()))
             continue
-        band, reasons, deciding = holding_band(rows, s in funds)
+        is_fund = s in funds
+        band, reasons, deciding = holding_band(rows, is_fund)
         newest = max((r["date"] for r in rows if r.get("date")), default=None)
+        agreed, counted = band_counts(band, deciding, is_fund)
+        margins = {} if is_fund else {r["metric"]: r["value"] for r in rows
+                                      if r["metric"] in QUALITY and _known(r)}
         out.append(HoldingBandRow(s, newest, band, reasons, tuple(r["metric"] for r in deciding),
-                                  _score_sources(s, deciding)))
+                                  _score_sources(s, deciding), agreed, counted,
+                                  margins.get("fcf_margin_change"), margins.get("op_margin_change")))
     return out
 
 
 def target_rows(key: str, account_type: str | None, day: str | None, base: float, held: dict[str, float],
-                household: Household, targets: Targets, extra_sources: tuple[dict, ...] = ()) -> list[TargetRow]:
+                household: Household, targets: Targets, extra_sources: tuple[dict, ...] = (),
+                reports: dict[str, tuple[str, ...]] | None = None,
+                exiting: frozenset[str] = frozenset(), held_after: frozenset[str] = frozenset()) -> list[TargetRow]:
     """One row per symbol of the account's entries (the first entry, as plan_split plans it; `rule` is `hold` when any
     entry of the name in the account is), with entry_gap's numbers: gap = |target - held| (0 within TOL), side short
     / over / on, top. A ratio entry with nothing via funds has no gap (`no_look_through`). Sources: the targets entry,
-    then `extra_sources` (the positions and cash rows), then a ratio entry's look-through files that hold the name."""
+    then `extra_sources` (the positions and cash rows), then a ratio entry's look-through files that hold the name.
+
+    D3's columns: `maximum` is the entry's `high` as the file states it (every entry, in the unit of `target`); `gate`
+    is `entry_gate` at `day` with the name's `reports` and whether it is in `exiting` (`exiting` for any entry of a
+    name whose exit stands; else None for an ungated entry or one in good standing); and `reported_after_review`, for
+    a gated entry only, the newest report date after its `reviewed` date and on or before `day`. An exit changes the
+    gate alone: what is held, the gap and the top are still the account's."""
+    reports = reports or {}
     entries = _account_entries(key, targets)
     on_hold = {e.symbol for e in entries if e.rule == "hold"}
     out: list[TargetRow] = []
@@ -733,15 +1016,71 @@ def target_rows(key: str, account_type: str | None, day: str | None, base: float
         if e.kind == "direct_passive_ratio":
             src += [sources.feed(f"{fund}.csv", None, s) for fund in sorted(household.look_through)
                     if household.look_through[fund].get(s)]
+        gate = entry_gate(e, reports.get(s, ()), day, s in exiting, s in held_after)
+        after = reported_after_review(e.reviewed, reports.get(s, ()), day) if e.gated and day is not None else None
         g = entry_gap(e, base, held, household)
         if g is None:
             out.append(TargetRow(key, account_type, s, rule, e.kind, e.target, round(household.direct.get(s, 0.0), 2),
-                                 None, None, None, day, tuple(src), "no_look_through"))
+                                 None, None, None, day, tuple(src), "no_look_through", e.high, gate, after))
             continue
         diff = g.target_value - g.held_value
         side = "short" if diff > TOL else "over" if diff < -TOL else "on"
         out.append(TargetRow(key, account_type, s, rule, e.kind, e.target, round(g.held_value, 2),
-                             round(abs(diff), 2) if side != "on" else 0.0, side, round(g.top, 2), day, tuple(src)))
+                             round(abs(diff), 2) if side != "on" else 0.0, side, round(g.top, 2), day, tuple(src),
+                             None, e.high, gate, after))
+    return out
+
+
+def _year_back(day: str) -> str:
+    """The same calendar date a year earlier (29 February -> 28 February), ISO."""
+    d = date.fromisoformat(day)
+    try:
+        return d.replace(year=d.year - 1).isoformat()
+    except ValueError:
+        return date(d.year - 1, 2, 28).isoformat()
+
+
+def sell_fact_rows(key: str, day: str, base: float, held: dict[str, float], units: dict[str, float],
+                   lots: list[dict], entries: dict[str, TargetEntry], stocks: frozenset[str]) -> list[SellFactRow]:
+    """Facts about each stock held in one account (pure; data only, no proposal and no wording).
+
+    One row per symbol of `stocks` that is in `held` (dollars by symbol), ascending. `weight_pct` = 100 x held / `base`
+    (0 for a base of nothing). `target_pct` and `max_pct` come from the symbol's entry in `entries` when it is a
+    percent entry (None without one, or for a ratio entry); `over_max` is 1 when held is more than `max_pct` of `base`
+    by over TOL, 0 when not, None without a maximum. `lots` are the account's open lots ({symbol, open_date,
+    units_left}): a lot is long-term when it was opened before the same calendar date a year before `day`; the
+    symbol's `long_term_pct` is 100 x long units / lot units and `short_term_value` is held x the rest's share of lot
+    units, both None (and `lot_units`) when it has no open lot units: unknown, not zero held over a year.
+    `position_units` is `units[symbol]` (None when absent). Sources: the positions row and, with lots, the lots."""
+    cutoff = _year_back(day)
+    by_symbol: dict[str, list[dict]] = {}
+    for lot in lots:
+        if (lot.get("units_left") or 0.0) > 1e-9:
+            by_symbol.setdefault(lot["symbol"], []).append(lot)
+    out: list[SellFactRow] = []
+    for s in sorted(stocks):
+        if s not in held:
+            continue
+        value = float(held[s])
+        weight = round(100 * value / base, 6) if base > 0 else 0.0
+        e = entries.get(s)
+        percent = e is not None and e.kind != "direct_passive_ratio"
+        target = e.target if percent else None
+        top = e.high if percent else None
+        over = None if top is None else int(value > top / 100 * base + TOL)
+        mine = by_symbol.get(s, [])
+        total = sum(l["units_left"] for l in mine)
+        src = [sources.derived("positions_latest", f"{key}/{s}", day)]
+        long_pct = short_value = lot_units = None
+        if total > 1e-9:
+            long_units = sum(l["units_left"] for l in mine if str(l["open_date"])[:10] < cutoff)
+            long_pct = round(100 * long_units / total, 6)
+            short_value = round(value * (total - long_units) / total, 2)
+            lot_units = round(total, 9)
+            src.append(sources.derived("lots", f"{key}/{s}", day))
+        qty = units.get(s)
+        out.append(SellFactRow(key, s, day, round(value, 2), weight, target, top, over, long_pct, short_value,
+                               lot_units, None if qty is None else float(qty), tuple(src)))
     return out
 
 
@@ -756,9 +1095,12 @@ def publish(store: Store, cfg: Config, targets: Targets | None, state: _State, c
                            if r["account"] in labels and r.get("asset_type") != "money_market"
                            and state.types.get(r["symbol"]) != "money_market" and not is_money_market(r["symbol"])})
     store.replace_holding_bands(band_rows(store, held_symbols, state.funds), checked_at)
+    store.replace_candidate_bands(
+        band_rows(store, [s for s in store.scored_companies() if s not in set(held_symbols)], state.funds), checked_at)
     rows: list[TargetRow] = []
     if targets is not None:
         account_types = store.split_account_types()
+        reports = store.split_report_dates(sorted({e.symbol for e in targets.entries}))
         positions_date: dict[str, str] = {}
         for r in state.positions:
             positions_date[r["account"]] = max(r["as_of_date"], positions_date.get(r["account"], ""))
@@ -775,8 +1117,40 @@ def publish(store: Store, cfg: Config, targets: Targets | None, state: _State, c
                 extra.append(sources.derived("cash_balances", key, cash_row[0]))
             day = positions_date.get(label) or cash_row[0]
             rows += target_rows(key, account_types.get(label), day, sum(held.values()) + cash, held,
-                                state.household, targets, tuple(extra))
+                                state.household, targets, tuple(extra), reports, state.exits.exiting,
+                                state.exits.held)
     store.replace_allocation_targets(rows)
+    # the speculation section's names and counted entries, for the speculation_share view (0047, 0061); never a
+    # line, never a target
+    store.replace_speculation_members(targets.speculation if targets is not None else None)
+
+    # Facts for the sell side: one set per configured account that has positions (a targets file is not needed).
+    facts: list[SellFactRow] = []
+    dates: dict[str, str] = {}
+    for r in state.positions:
+        dates[r["account"]] = max(r["as_of_date"], dates.get(r["account"], ""))
+    for key, label in sorted(alloc.accounts.items()):
+        if label not in dates:
+            continue
+        held = _held_in(state.positions, label)
+        cash_row = state.cash_rows.get(label)
+        base = sum(held.values()) + (float(cash_row[1] or 0.0) if cash_row is not None else 0.0)
+        units: dict[str, float] = {}
+        for r in state.positions:
+            if r["account"] == label and r.get("quantity") is not None:
+                units[r["symbol"]] = units.get(r["symbol"], 0.0) + float(r["quantity"])
+        entries: dict[str, TargetEntry] = {}
+        if targets is not None:
+            for e in _account_entries(key, targets):
+                entries.setdefault(e.symbol, e)
+        stocks = frozenset(sym for sym in held if state.types.get(sym) in ("stock", "foreign_filer"))
+        for f in sell_fact_rows(key, dates[label], base, held, units, store.split_lots(label), entries, stocks):
+            e = entries.get(f.symbol)
+            if e is not None and targets is not None:
+                f = replace(f, sources=(sources.feed(targets.file_name, targets.last_revised,
+                                                     f"{e.account}/{f.symbol}"),) + f.sources)
+            facts.append(f)
+    store.replace_sell_facts(facts)
 
 
 def run(store: Store, cfg: Config, *, checked_at: str | None, now: datetime) -> SplitReport:
@@ -798,7 +1172,11 @@ def run(store: Store, cfg: Config, *, checked_at: str | None, now: datetime) -> 
     look-through file whose type is unknown or missing; any other symbol of unknown or missing type is, for caps, a fund
     without a file (`type_unknown`). An open proposal's lines are never rewritten; the same cash writes nothing, except
     that a proposal that held money back (fraction under 1) is made again for the same cash once its cash date is
-    RESCORE_DAYS or more before the newest cash row (the week turned: a new score, and the wait guard can fire). The
+    RESCORE_DAYS or more before the newest cash row (the week turned: a new score, and the wait guard can fire),
+    that an open proposal stamped with older rules than RULES_VERSION (or with none) is made again for it, and that
+    one his exit decisions have moved under is (`_exits_moved`: a line to a name whose exit now stands, or a name left
+    out as `exiting` whose status file now shows none standing). A status file that cannot be read never fails the
+    run: it is read as no exit, moves no open proposal, and is counted in the notes (`_exit_notes`). The
     week score (`_new_proposal`) decides how much of the cash is split; `weeks_waited` runs on while each proposal
     replaces, or follows a spent one that left at least `min_new`, of one that held money back. `now` stamps
     created_at / closed_at, `checked_at` is the covering check run's finish. Notes name targets-file account names,
@@ -831,8 +1209,11 @@ def run(store: Store, cfg: Config, *, checked_at: str | None, now: datetime) -> 
     for r in positions:
         positions_date[r["account"]] = max(r["as_of_date"], positions_date.get(r["account"], ""))
 
+    exits = state.exits
     hh_notes = _household_notes(n_left_out, n_stale_cash, alloc.household_days)
-    run_notes: list[str] = list(hh_notes)
+    # A folder config.toml names that is not there is said; one that is only the default place to look is not.
+    run_notes: list[str] = list(hh_notes) + _exit_notes(
+        exits, cfg.investing_named and folder_missing(cfg.investing_dir))
     household_notes = [{"symbol": None, "reason": n} for n in hh_notes]
     open_keys = set(store.open_proposal_keys())
     for key in sorted(open_keys - set(alloc.accounts)):
@@ -882,7 +1263,8 @@ def run(store: Store, cfg: Config, *, checked_at: str | None, now: datetime) -> 
                 current = None
                 if cash < alloc.min_new - _CMP_EPS:
                     continue
-            elif cash < current["cash"] + alloc.min_new - _CMP_EPS and not _week_turned(current, cash_date):
+            elif (cash < current["cash"] + alloc.min_new - _CMP_EPS and not _week_turned(current, cash_date)
+                  and not _older_rules(current) and not _exits_moved(current, exits)):
                 continue                                        # under min_new more: the open one stands
         else:
             prev = store.last_proposal(key)
@@ -908,7 +1290,7 @@ def run(store: Store, cfg: Config, *, checked_at: str | None, now: datetime) -> 
             counted = alloc.accounts.get(other) in kept_cash
             pending = with_pending(pending, [(l["symbol"], l["dollars"]) for l in p["lines"]], add_to_total=not counted)
         proposal = _new_proposal(store, cfg, key, label, cash_date, cash, targets, pending, positions, funds, extra,
-                                 account_types.get(label), _waiting_since(prev, prev_left, alloc.min_new))
+                                 account_types.get(label), _waiting_since(prev, prev_left, alloc.min_new), exits)
         store.write_proposal(proposal, created_at=stamp, checked_at=checked_at,
                              replaces=current["id"] if current is not None else None)
         if current is not None:

@@ -34,6 +34,9 @@ class _NoOutside:
     def figures(self, symbol):
         return None
 
+    def annual(self, symbol):
+        return []
+
 
 @pytest.fixture(autouse=True)
 def no_real_outside_source(monkeypatch):
@@ -42,6 +45,33 @@ def no_real_outside_source(monkeypatch):
     from financial_data_collector.check import outside
 
     monkeypatch.setattr(outside, "default_source", lambda: _NoOutside())
+
+
+@pytest.fixture(autouse=True)
+def no_real_workbook_folder(monkeypatch, tmp_path_factory):
+    """No test writes a workbook into this computer's own data folder: the folder `load_config` gives when
+    config.toml names none is one under pytest's temporary directory. (A sync's last step writes one workbook per
+    name there.) A test that reads a workbook sets `[workbook] dir` itself; one that passes its own `env` gets the
+    real rule."""
+    from financial_data_collector import config
+
+    real = config.default_workbook_dir
+    monkeypatch.setattr(config, "default_workbook_dir",
+                        lambda env=None: real(env) if env is not None
+                        else tmp_path_factory.getbasetemp() / "default-workbooks")
+
+
+@pytest.fixture(autouse=True)
+def no_real_filings_folder(monkeypatch, tmp_path_factory):
+    """No test saves a filing into this computer's own data folder: the folder `load_config` gives when config.toml
+    names none is one under pytest's temporary directory. (The filings step downloads documents there.) A test that
+    reads the documents sets `[filings] dir` itself; one that passes its own `env` gets the real rule."""
+    from financial_data_collector import config
+
+    real = config.default_filings_dir
+    monkeypatch.setattr(config, "default_filings_dir",
+                        lambda env=None: real(env) if env is not None
+                        else tmp_path_factory.getbasetemp() / "default-filings")
 
 
 class _NoYahoo:
@@ -64,3 +94,20 @@ def no_real_yahoo(monkeypatch):
     from financial_data_collector.collectors import yahoo
 
     monkeypatch.setattr(yahoo, "default_client", lambda: _NoYahoo())
+
+
+@pytest.fixture(autouse=True)
+def no_real_index(monkeypatch):
+    """No test reaches Yahoo for the S&P 500's closes: asked without a stand-in, as a sync's market step asks when
+    it is given none, `market_history.index_closes` fails like a dead network. A test of the step passes its own
+    through `index_yf=`; a test of the collector passes `yf=`."""
+    from financial_data_collector.collectors import market_history
+
+    real = market_history.index_closes
+
+    def offline(start, yf=None):
+        if yf is None:
+            raise OSError("no network in tests")
+        return real(start, yf)
+
+    monkeypatch.setattr(market_history, "index_closes", offline)

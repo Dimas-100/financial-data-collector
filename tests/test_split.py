@@ -4,8 +4,10 @@ import math
 
 import pytest
 
-from financial_data_collector.derive.split import (PRIMARY_COMPANY, PRIMARY_FUND, Household, SplitPlan,
-                                                   holding_band, household_of, plan_split)
+from financial_data_collector.derive.split import (GATE_CODES, NAME_WEEK_CAP, PRIMARY_COMPANY, PRIMARY_FUND,
+                                                   REVIEW_DAYS, Household, SplitPlan, band_counts, entry_gate, holding_band, sell_fact_rows,
+                                                   destinations, household_of, plan_split, reported_after_review,
+                                                   review_overdue, target_rows)
 from financial_data_collector.models import Cap, Sleeve, SplitLine, TargetEntry, Targets
 
 DAY = "2026-10-29"
@@ -162,8 +164,31 @@ def test_reasons_come_back_as_a_tuple_and_the_rows_are_the_inputs():
     assert decided[0] is rows[0]
 
 
+def _fcf(reason="free cash flow not positive") -> dict:
+    return {"symbol": "AAA", "date": DAY, "metric": "p_fcf", "value": None, "band": None,
+            "status": "unsupported", "status_reason": reason, "sources": "[]"}
+
+
+def test_negative_free_cash_flow_can_never_read_cheap():
+    band, reasons, rows = holding_band(_company(pe="cheap", p_fcf=None, ev_ebit="cheap", ps="cheap") + [_fcf()], False)
+    assert (band, reasons) == ("usual", ("unsupported:p_fcf", "fcf_not_positive"))
+    assert "p_fcf" in [r["metric"] for r in rows]
+
+
+def test_negative_free_cash_flow_is_said_on_a_band_that_was_not_cheap():
+    band, reasons, _ = holding_band(_company(pe="premium", p_fcf=None, ev_ebit="premium", ps="usual") + [_fcf()], False)
+    assert (band, reasons) == ("premium", ("unsupported:p_fcf", "premium_by:pe+ev_ebit", "fcf_not_positive"))
+
+
+def test_a_missing_free_cash_flow_figure_does_not_block_cheap():
+    rows = _company(pe="cheap", p_fcf=None, ev_ebit="cheap", ps="cheap") + [_fcf("no free cash flow figure")]
+    band, reasons, _ = holding_band(rows, False)
+    assert band == "cheap" and "fcf_not_positive" not in reasons
+
+
 def test_no_reason_says_buy():
     cases = [
+        (_company(pe="cheap", p_fcf=None, ev_ebit="cheap", ps="cheap") + [_fcf()], False),
         (_company(pe="cheap", p_fcf="cheap", ev_ebit="usual", ps=None), False),
         (_company(pe="cheap", p_fcf="cheap", ev_ebit="cheap", ps="premium"), False),
         (_company(pe="premium", p_fcf="premium", ev_ebit="premium", ps="cheap"), False),
@@ -196,6 +221,18 @@ def _e(symbol: str, target: float, high: float | None = None, *, kind: str = "pc
                        "Hold?" if rule == "unknown" else None)
 
 
+def _g(symbol, target, high=None, *, conviction="medium", audited="2026-10-01", reviewed="2026-10-01"):
+    high = round(target * 1.5, 6) if high is None else high
+    return TargetEntry("brokerage", symbol, "pct_of_account", target, round(target * 0.75, 6), high,
+                       "contributions", None, tier="core", conviction=conviction, audited=audited,
+                       reviewed=reviewed, gated=True)
+
+
+CHEAP = ("cheap", ("cheap_by:pe+p_fcf",))
+USUAL = ("usual", ("disagree",))
+BIG = 100_000.0                                   # weekly cap 1% = 1000
+
+
 def _hh(total: float = 10_000.0, direct=None, indirect=None, look_through=None, funds=()) -> Household:
     return Household(total, dict(direct or {}), dict(indirect or {}), dict(look_through or {}), frozenset(funds))
 
@@ -205,11 +242,15 @@ def _usual(*symbols: str) -> dict:
 
 
 def _plan(entries, cash, *, base=1000.0, held=None, hh=None, bands=None, sleeves=(), caps=(), min_line=10,
-          account="brokerage") -> SplitPlan:
+          account="brokerage", day=None, reports=None, bought=None, exiting=None, held_after=None) -> SplitPlan:
     targets = Targets(tuple(entries), tuple(sleeves), tuple(caps), "2026-01-15", "sizing-targets.json", ())
     if bands is None:
         bands = _usual(*(e.symbol for e in entries))
-    return plan_split(account, cash, base, dict(held or {}), hh or _hh(), targets, bands, TILT, min_line)
+    more = {} if exiting is None else {"exiting": frozenset(exiting)}      # None: the argument is not passed at all
+    if held_after is not None:
+        more["held_after"] = frozenset(held_after)
+    return plan_split(account, cash, base, dict(held or {}), hh or _hh(), targets, bands, TILT, min_line,
+                      day=day, reports=reports, bought=bought, **more)
 
 
 def _d(plan: SplitPlan) -> dict[str, int]:
@@ -637,7 +678,15 @@ def test_split_reasons_and_notes_never_say_buy():
                _e("SPY", 10), _e("GLD", 0.5)]
     plan = _plan(entries, 400, hh=hh, held={"SPY": 200.0}, caps=[Cap("AAPL", 5.0)], bands={})
     codes = [r for line in plan.lines for r in line.reasons] + [n["reason"] for n in plan.notes]
+    # Gated: AAPL premium, KO over its maximum (7500), JNJ's week already spent, MSFT capped while it builds.
+    gated = _plan([_g("AAPL", 5), _g("KO", 5), _g("JNJ", 5), _g("MSFT", 5)], 3000, base=BIG, day=DAY,
+                  held={"AAPL": 4000, "KO": 8000, "JNJ": 4000, "MSFT": 5000}, bought={"JNJ": 1000.0},
+                  bands={"AAPL": ("premium", ("premium_by:pe+ps",)), "KO": CHEAP, "JNJ": USUAL, "MSFT": CHEAP})
+    gated_codes = [r for line in gated.lines for r in line.reasons] + [n["reason"] for n in gated.notes]
+    assert {"premium", "over_max", "weekly_cap", "build"} <= set(gated_codes)
+    codes += gated_codes
     assert codes and not any("buy" in c.lower() for c in codes)
+    assert not any("," in c for c in codes)
 
 
 # ---- final fix wave: a hold anywhere in the account wins, everything under the minimum folds, untyped names
@@ -713,3 +762,317 @@ def test_with_pending_adds_another_accounts_open_lines():
     assert got.total == 5000.0                                       # that account's cash is already counted
     assert with_pending(hh, [("AAPL", 300)], add_to_total=True).total == 5300.0
     assert hh.direct == {"AAPL": 100.0}                              # the household itself is not changed
+
+
+# ---- opportunity system plan 2, Task 3: D3 for gated entries. An entry is gated when the targets file gives it any
+# of tier, conviction, audited, reviewed (`_g`); `_e` entries carry none and split exactly as before.
+
+def test_the_d3_constants():
+    assert (REVIEW_DAYS, NAME_WEEK_CAP) == (14, 0.01)
+    assert GATE_CODES == ("exiting", "held", "not_audited", "low_conviction", "review_overdue")
+
+
+def test_entry_gate_order_and_an_ungated_entry():
+    assert entry_gate(_e("AAPL", 5), ("2026-01-02",), DAY) is None                     # no gate fields: no gate
+    assert entry_gate(_g("AAPL", 5, audited=None, conviction="low"), (), DAY) == "not_audited"   # the first that bars
+    assert entry_gate(_g("AAPL", 5, conviction="high"), ("2026-10-10",), DAY) == "review_overdue"
+    assert entry_gate(_g("AAPL", 5, conviction="high"), ("2026-10-10",), None) is None   # no day: no review check
+    assert entry_gate(_g("AAPL", 5), (), DAY) is None
+    # his decision to sell out comes before every other gate, and bars an entry with no gate field too
+    assert entry_gate(_g("AAPL", 5, audited=None, conviction="low"), ("2026-10-10",), DAY, True) == "exiting"
+    assert entry_gate(_g("AAPL", 5), (), None, True) == "exiting"
+    assert entry_gate(_e("AAPL", 5), (), DAY, True) == "exiting"
+    assert entry_gate(_e("AAPL", 5), (), DAY, False) is None
+
+
+def test_a_gated_name_below_target_fills_to_target_not_past_it():
+    plan = _plan([_g("AAPL", 5)], 300, base=10_000.0, held={"AAPL": 450}, bands={"AAPL": USUAL}, day=DAY)
+    assert _d(plan) == {"AAPL": 50} and plan.waits == 250.0
+    assert _line(plan, "AAPL").reasons == ("disagree", "at_target")
+
+
+def test_a_cheap_name_builds_past_target_after_the_adds():
+    # AAPL short 100, build room 900 (cap 1000 - 100); KO short 200. Adds 100 + 200, then AAPL builds 300.
+    plan = _plan([_g("AAPL", 5), _g("KO", 5)], 600, base=BIG, held={"AAPL": 4900, "KO": 4800},
+                 bands={"AAPL": CHEAP, "KO": USUAL}, day=DAY)
+    assert _d(plan) == {"AAPL": 400, "KO": 200}
+    assert _line(plan, "AAPL").reasons == ("cheap_by:pe+p_fcf", "build")
+    assert _line(plan, "KO").reasons == ("disagree", "at_target")
+
+
+def test_adds_come_before_builds():
+    plan = _plan([_g("AAPL", 5), _g("KO", 5)], 250, base=BIG, held={"AAPL": 4900, "KO": 4800},
+                 bands={"AAPL": CHEAP, "KO": USUAL}, day=DAY)
+    assert _d(plan) == {"AAPL": 100, "KO": 150} and "build" not in _line(plan, "AAPL").reasons
+
+
+def test_between_target_and_maximum_only_a_cheap_name_builds():
+    usual = _plan([_g("AAPL", 5)], 2000, base=BIG, held={"AAPL": 6000}, bands={"AAPL": USUAL}, day=DAY)
+    assert _d(usual) == {} and _notes(usual) == [("AAPL", "at_or_over_target")]
+    cheap = _plan([_g("AAPL", 5)], 2000, base=BIG, held={"AAPL": 6000}, bands={"AAPL": CHEAP}, day=DAY)
+    assert _d(cheap) == {"AAPL": 1000}
+    assert _line(cheap, "AAPL").reasons == ("cheap_by:pe+p_fcf", "build", "weekly_cap")
+
+
+def test_premium_gets_nothing_for_a_gated_name_and_half_for_an_ungated_one():
+    plan = _plan([_g("AAPL", 5), _e("JNJ", 5)], 300, base=BIG, held={"AAPL": 4000, "JNJ": 4000}, day=DAY,
+                 bands={"AAPL": ("premium", ("premium_by:pe+ps",)), "JNJ": ("premium", ("premium_by:pe+ps",))})
+    assert _d(plan) == {"JNJ": 300} and _line(plan, "JNJ").tilt == 0.5
+    assert ("AAPL", "premium") in _notes(plan)
+
+
+def test_over_its_maximum_gets_nothing_whatever_the_band():
+    plan = _plan([_g("AAPL", 5)], 300, base=BIG, held={"AAPL": 8000}, bands={"AAPL": CHEAP}, day=DAY)
+    assert _notes(plan) == [("AAPL", "over_max")]
+
+
+@pytest.mark.parametrize("kw, code", [({"conviction": "low"}, "low_conviction"), ({"conviction": None}, "low_conviction"),
+                                      ({"audited": None}, "not_audited")])
+def test_a_gate_value_that_did_not_read_bars_the_name(kw, code):
+    plan = _plan([_g("AAPL", 5, **kw)], 300, base=BIG, held={"AAPL": 4000}, bands={"AAPL": CHEAP}, day=DAY)
+    assert _d(plan) == {} and _notes(plan) == [("AAPL", code)]
+
+
+def test_review_overdue_boundaries():
+    day, rev = "2026-10-29", "2026-09-18"
+    assert not review_overdue(rev, ("2026-10-15",), day)          # 14 days: not yet
+    assert review_overdue(rev, ("2026-10-14",), day)              # 15 days
+    assert not review_overdue(rev, ("2026-09-18",), day)          # on the reviewed day: not after it
+    assert not review_overdue(rev, ("2026-11-20",), day)          # a scheduled date still ahead
+    assert review_overdue(None, ("2026-01-02",), day)             # no reviewed date: every old report counts
+    assert reported_after_review(rev, ("2026-07-30", "2026-10-20", "2026-11-20"), day) == "2026-10-20"
+
+
+def test_an_overdue_review_gets_nothing():
+    plan = _plan([_g("AAPL", 5)], 300, base=BIG, held={"AAPL": 4000}, bands={"AAPL": CHEAP}, day=DAY,
+                 reports={"AAPL": ("2026-10-10",)})                   # after reviewed 2026-10-01, 19 days before DAY
+    assert _notes(plan) == [("AAPL", "review_overdue")]
+
+
+def test_the_weekly_cap_nets_what_was_bought():
+    def plan(bought):
+        return _plan([_g("AAPL", 10)], 2000, base=BIG, held={"AAPL": 5000}, bands={"AAPL": USUAL}, day=DAY,
+                     bought={"AAPL": bought})
+    assert _d(plan(700.0)) == {"AAPL": 300} and _line(plan(700.0), "AAPL").reasons[-1] == "weekly_cap"
+    for spent in (1000.0, 1200.0):
+        assert _d(plan(spent)) == {} and _notes(plan(spent)) == [("AAPL", "weekly_cap")]
+
+
+def test_a_maximum_equal_to_the_target_allows_no_build():
+    """Today's interim JSON: max = target."""
+    under = _plan([_g("AAPL", 5, 5)], 500, base=BIG, held={"AAPL": 4900}, bands={"AAPL": CHEAP}, day=DAY)
+    assert _d(under) == {"AAPL": 100} and "build" not in _line(under, "AAPL").reasons
+    over = _plan([_g("AAPL", 5, 5)], 500, base=BIG, held={"AAPL": 6000}, bands={"AAPL": CHEAP}, day=DAY)
+    assert _notes(over) == [("AAPL", "over_max")]
+
+
+def test_an_ungated_line_and_a_build_in_one_account():
+    # VOO (no gate fields) short 100, top 400: it fills to its own top in the first fill; AAPL builds with the rest.
+    plan = _plan([_e("VOO", 10, 10.3), _g("AAPL", 5)], 500, base=BIG, held={"VOO": 9900, "AAPL": 5000},
+                 bands={"VOO": USUAL, "AAPL": CHEAP}, day=DAY)
+    assert _d(plan) == {"VOO": 400, "AAPL": 100}
+
+
+def test_entries_without_gate_fields_split_exactly_as_before():
+    entries = [_e("AAPL", 13, 14), _e("VOO", 50, 100), _e("JNJ", 10)]
+    bands = {"AAPL": USUAL, "VOO": USUAL, "JNJ": ("premium", ("premium_by:pe+ps",))}
+    before = _plan(entries, 1000, held={"AAPL": 100}, bands=bands)
+    after = _plan(entries, 1000, held={"AAPL": 100}, bands=bands, day=DAY,
+                  reports={s: ("2026-01-02",) for s in ("AAPL", "VOO", "JNJ")}, bought={"AAPL": 999.0, "VOO": 999.0})
+    assert after == before
+    assert _d(before) == {"VOO": 872, "JNJ": 87, "AAPL": 40}      # premium halved, VOO past its target to its top
+
+
+def test_entries_without_gate_fields_ignore_the_gate_inputs_across_a_sweep():
+    # The wide sweep's plan (a sleeve, a cap through a fund, a ratio line, a hold): every cash amount gives the same plan,
+    # to the cent, whatever earnings dates and purchases are handed in.
+    hh = _hh(total=20_000.0, direct={"AAPL": 600.0, "JNJ": 50.0}, indirect={"AAPL": 300.0, "JNJ": 80.0},
+             look_through={"VOO": {"AAPL": 0.07, "JNJ": 0.01}}, funds={"VOO", "VFIAX"})
+    sleeve = Sleeve("brokerage", "Defensives", ("KO", "JNJ"), None, 12.0, "contributions")
+    entries = [_e("VOO", 40), _e("VFIAX", 10), _e("AAPL", 8), _e("KO", 9),
+               _e("JNJ", 1.2, 1.5, kind="direct_passive_ratio"), _e("GLD", 4, rule="hold")]
+    held = {"VOO": 150.0, "AAPL": 30.0, "KO": 40.0, "JNJ": 20.0}
+    bands = {"VOO": ("cheap", ()), "AAPL": ("premium", ()), "KO": ("usual", ())}
+    reports = {s: ("2026-01-02", "2026-10-01") for s in ("VOO", "VFIAX", "AAPL", "KO", "JNJ", "GLD")}
+    bought = {s: 5000.0 for s in ("VOO", "VFIAX", "AAPL", "KO", "JNJ")}
+    for cents in range(0, 200_000, 1999):
+        kw = dict(base=1000.0, held=held, hh=hh, bands=bands, sleeves=[sleeve], caps=[Cap("AAPL", 5.0)])
+        assert _plan(entries, cents / 100, day=DAY, reports=reports, bought=bought, **kw) == _plan(entries, cents / 100, **kw)
+
+
+def test_band_counts():
+    rows = _company(pe="cheap", p_fcf="cheap", ev_ebit="usual", ps="cheap")
+    band, _, decided = holding_band(rows, False)
+    assert band_counts(band, decided, False) == (3, 4)
+    band, _, decided = holding_band(_company(pe="cheap", p_fcf="cheap", ev_ebit="cheap", ps="premium"), False)
+    assert (band, band_counts(band, decided, False)) == ("usual", (0, 4))
+
+
+# Opportunity system, Task 7: facts for the sell side (data only)
+
+def test_sell_facts_weight_against_maximum_and_lots_over_a_year():
+    lots = [{"symbol": "AAPL", "open_date": d, "units_left": u}
+            for d, u in (("2025-10-29", 6.0), ("2025-10-30", 2.0), ("2026-06-01", 2.0))]
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 10_000.0, {"AAPL": 1300.0}, {"AAPL": 10.0}, lots,
+                            {"AAPL": _g("AAPL", 8, 12)}, frozenset({"AAPL"}))
+    assert (row.weight_pct, row.target_pct, row.max_pct, row.over_max) == (13.0, 8.0, 12.0, 1)
+    # 2025-10-30 is exactly one year: still short-term
+    assert (row.long_term_pct, row.short_term_value, row.lot_units, row.position_units) == (60.0, 520.0, 10.0, 10.0)
+
+
+def test_at_its_maximum_is_not_over_it():
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 10_000.0, {"AAPL": 1200.0}, {"AAPL": 1.0}, [],
+                            {"AAPL": _g("AAPL", 8, 12)}, frozenset({"AAPL"}))
+    assert row.over_max == 0 and (row.long_term_pct, row.short_term_value) == (None, None)
+
+
+def test_a_stock_without_an_entry_has_no_maximum_and_funds_are_left_out():
+    rows = sell_fact_rows("brokerage", "2026-10-30", 10_000.0, {"KO": 500.0, "VOO": 4000.0}, {}, [], {},
+                          frozenset({"KO"}))
+    assert [(r.symbol, r.max_pct, r.over_max) for r in rows] == [("KO", None, None)]
+
+
+def test_no_lots_reads_as_unknown_not_as_zero_over_a_year():
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 10_000.0, {"KO": 500.0}, {"KO": 5.0},
+                            [{"symbol": "VOO", "open_date": "2020-01-02", "units_left": 3.0}], {}, frozenset({"KO"}))
+    assert (row.long_term_pct, row.short_term_value, row.lot_units) == (None, None, None)
+    assert row.position_units == 5.0                       # the position's own units are still a fact
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 10_000.0, {"KO": 500.0}, {},
+                            [{"symbol": "KO", "open_date": "2020-01-02", "units_left": 0.0}], {}, frozenset({"KO"}))
+    assert (row.long_term_pct, row.short_term_value, row.position_units) == (None, None, None)   # no units to share
+
+
+def test_a_lot_opened_on_a_leap_day_turns_long_after_28_february():
+    lots = [{"symbol": "KO", "open_date": "2024-02-29", "units_left": 1.0}]
+    kw = dict(base=1000.0, held={"KO": 100.0}, units={"KO": 1.0}, lots=lots, entries={}, stocks=frozenset({"KO"}))
+    assert sell_fact_rows("brokerage", "2025-02-28", **kw)[0].long_term_pct == 0.0     # a year back is 2024-02-28
+    assert sell_fact_rows("brokerage", "2025-03-01", **kw)[0].long_term_pct == 100.0
+    # the day itself is 29 February: a year back is 28 February
+    kw["lots"] = [{"symbol": "KO", "open_date": "2027-02-27", "units_left": 1.0}]
+    assert sell_fact_rows("brokerage", "2028-02-29", **kw)[0].long_term_pct == 100.0
+    assert sell_fact_rows("brokerage", "2028-02-27", **kw)[0].long_term_pct == 0.0
+
+
+def test_a_ratio_entry_and_an_account_with_no_base_have_no_percentages_of_their_own():
+    ratio = TargetEntry("brokerage", "KO", "direct_passive_ratio", 1.5, 1.0, 2.0, "contributions", None)
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 1000.0, {"KO": 100.0}, {"KO": 1.0}, [], {"KO": ratio},
+                            frozenset({"KO"}))
+    assert (row.target_pct, row.max_pct, row.over_max, row.weight_pct) == (None, None, None, 10.0)
+    (row,) = sell_fact_rows("brokerage", "2026-10-30", 0.0, {"KO": 0.0}, {}, [], {}, frozenset({"KO"}))
+    assert row.weight_pct == 0.0
+
+
+# ---- stock lifecycle plan 5, Task 3: a name whose exit stands (his recorded decision to sell out, read from the
+# investing folder's research status files by derive/exits.py) gets nothing new, reason `exiting`.
+
+def test_an_exiting_name_gets_nothing_and_the_others_share_its_dollars():
+    entries = [_e("VOO", 50), _e("AAPL", 20), _e("MSFT", 20)]
+    held = {"VOO": 400, "AAPL": 100, "MSFT": 100}                 # base 900: short 50, 80, 80; tops 162.5, 125, 125
+    before = _plan(entries, 300, base=900.0, held=held)
+    assert _d(before) == {"AAPL": 114, "MSFT": 114, "VOO": 71}
+    plan = _plan(entries, 300, base=900.0, held=held, exiting={"AAPL"})
+    assert _d(plan) == {"VOO": 162, "MSFT": 125} and plan.waits == 13.0
+    assert _notes(plan) == [("AAPL", "exiting")]
+    assert all("exiting" not in line.reasons for line in plan.lines)           # a line never carries the code
+    assert _plan(entries, 300, base=900.0, held=held, exiting=()) == before    # no exit on file: exactly as before
+
+
+def test_an_exit_bars_a_gated_name_whatever_its_band_and_before_its_other_gates():
+    plan = _plan([_g("AAPL", 5), _g("KO", 5, conviction="low"), _g("JNJ", 5)], 600, base=BIG,
+                 held={"AAPL": 4000, "KO": 4000, "JNJ": 4900}, bands={"AAPL": CHEAP, "KO": CHEAP, "JNJ": USUAL},
+                 day=DAY, reports={"AAPL": ("2026-10-10",)}, exiting={"AAPL", "KO"})
+    assert _d(plan) == {"JNJ": 100}
+    assert _notes(plan) == [("AAPL", "exiting"), ("KO", "exiting")]
+
+
+def test_the_targets_files_own_rules_are_said_before_an_exit():
+    entries = [_e("KO", 10, rule="hold"), _e("GLD", 10, rule="unknown"), _e("AAPL", 10), _e("AAPL", 20),
+               _e("JNJ", 1.2, 1.5, kind="direct_passive_ratio")]
+    plan = _plan(entries, 300, exiting={"KO", "GLD", "AAPL", "JNJ"})
+    assert _d(plan) == {}
+    assert _notes(plan) == [("KO", "hold"), ("GLD", "unknown_rule"), ("AAPL", "exiting"), ("AAPL", "duplicate"),
+                            ("JNJ", "exiting")]                    # a ratio entry: said before `no_look_through`
+
+
+def test_an_exit_bars_the_name_in_every_account():
+    roth = [_e("AAPL", 20, account="roth"), _e("VOO", 50, account="roth")]
+    plan = _plan(roth, 300, account="roth", exiting={"AAPL"})
+    assert _d(plan) == {"VOO": 300} and _notes(plan) == [("AAPL", "exiting")]
+
+
+def test_an_exiting_name_is_no_destination_of_the_week():
+    targets = Targets((_e("VOO", 50), _g("AAPL", 20)), (), (), "2026-01-15", "sizing-targets.json", ())
+    kw = dict(day=DAY, reports={}, bought={})
+    got = destinations("brokerage", 1000.0, {}, _hh(), targets, {"AAPL": CHEAP}, **kw)
+    assert [d[0] for d in got] == ["VOO", "AAPL"]
+    got = destinations("brokerage", 1000.0, {}, _hh(), targets, {"AAPL": CHEAP}, exiting=frozenset({"AAPL"}), **kw)
+    assert [d[0] for d in got] == ["VOO"]
+
+
+def test_target_rows_say_exiting_as_the_gate_and_leave_the_other_numbers_alone():
+    targets = Targets((_e("VOO", 50), _g("AAPL", 20, conviction="low"), _e("KO", 10, rule="hold")), (), (),
+                      "2026-01-15", "sizing-targets.json", ())
+    held = {"VOO": 300.0, "AAPL": 100.0, "KO": 50.0}
+    plain = {r.symbol: r for r in target_rows("brokerage", "brokerage", DAY, 1000.0, held, _hh(), targets)}
+    rows = {r.symbol: r for r in target_rows("brokerage", "brokerage", DAY, 1000.0, held, _hh(), targets,
+                                             exiting=frozenset({"AAPL", "VOO", "KO"}))}
+    assert {s: r.gate for s, r in plain.items()} == {"VOO": None, "AAPL": "low_conviction", "KO": None}
+    assert {s: r.gate for s, r in rows.items()} == {"VOO": "exiting", "AAPL": "exiting", "KO": "exiting"}
+    assert rows["KO"].rule == "hold"                               # the file's rule is still the file's
+    for s in plain:                                                # nothing else moves: the shares are still held
+        a, b = plain[s], rows[s]
+        assert (a.held_value, a.gap, a.side, a.top, a.maximum, a.target) == \
+               (b.held_value, b.gap, b.side, b.top, b.maximum, b.target)
+
+
+def test_an_exiting_name_does_not_count_toward_the_limit_of_held_names():
+    """The collector reads no limit and counts no names. What it publishes is the gate column: a reader counting the
+    names held against the limit takes the gated entries and leaves out the rows whose gate is `exiting`."""
+    entries = [_e("VOO", 50), _g("AAPL", 5), _g("KO", 5), _g("JNJ", 5)]
+    targets = Targets(tuple(entries), (), (), "2026-01-15", "sizing-targets.json", ())
+    held = {"VOO": 400.0, "AAPL": 30.0, "KO": 40.0, "JNJ": 20.0}
+    rows = target_rows("brokerage", "brokerage", DAY, 1000.0, held, _hh(), targets, exiting=frozenset({"KO", "VOO"}))
+    assert {r.symbol: r.gate for r in rows} == {"VOO": "exiting", "AAPL": None, "KO": "exiting", "JNJ": None}
+    gated = {e.symbol for e in entries if e.gated}
+    assert sorted(r.symbol for r in rows if r.symbol in gated and r.gate != "exiting") == ["AAPL", "JNJ"]
+
+
+def test_no_exit_on_file_splits_exactly_as_before_across_a_sweep():
+    hh = _hh(total=20_000.0, direct={"AAPL": 600.0, "JNJ": 50.0}, indirect={"AAPL": 300.0, "JNJ": 80.0},
+             look_through={"VOO": {"AAPL": 0.07, "JNJ": 0.01}}, funds={"VOO", "VFIAX"})
+    entries = [_e("VOO", 40), _e("VFIAX", 10), _g("AAPL", 8), _g("KO", 9, conviction="low"),
+               _e("JNJ", 1.2, 1.5, kind="direct_passive_ratio"), _e("GLD", 4, rule="hold")]
+    held = {"VOO": 150.0, "AAPL": 30.0, "KO": 40.0, "JNJ": 20.0}
+    for cents in range(0, 200_000, 1999):
+        kw = dict(base=1000.0, held=held, hh=hh, caps=[Cap("AAPL", 5.0)], day=DAY)
+        assert _plan(entries, cents / 100, exiting=(), **kw) == _plan(entries, cents / 100, **kw)
+        assert _plan(entries, cents / 100, exiting={"MSFT", "PG"}, **kw) == _plan(entries, cents / 100, **kw)
+
+
+# ---- reviews together (investing, 2026-12-13): a name he holds, or trims, after a broken review gets nothing new until
+# a later review clears it, reason `held`: after `exiting`, before D3's gates.
+
+def test_a_name_held_after_a_broken_review_gets_no_new_money():
+    entries = [_e("VOO", 50), _e("AAPL", 20), _e("MSFT", 20)]
+    held = {"VOO": 400, "AAPL": 100, "MSFT": 100}
+    before = _plan(entries, 300, base=900.0, held=held)
+    plan = _plan(entries, 300, base=900.0, held=held, held_after={"AAPL"})
+    assert _d(plan) == {"VOO": 162, "MSFT": 125} and _notes(plan) == [("AAPL", "held")]
+    assert _plan(entries, 300, base=900.0, held=held, held_after=()) == before       # cleared: money as before
+
+
+def test_held_comes_after_an_exit_and_before_the_other_gates():
+    assert entry_gate(_g("AAPL", 5, audited=None), (), DAY, False, True) == "held"
+    assert entry_gate(_e("AAPL", 5), (), DAY, False, True) == "held"
+    assert entry_gate(_g("AAPL", 5), (), DAY, True, True) == "exiting"
+    assert entry_gate(_g("AAPL", 5), (), DAY, False, False) is None
+
+
+def test_a_held_name_is_no_destination_and_its_row_says_held():
+    targets = Targets((_e("VOO", 50), _g("AAPL", 20)), (), (), "2026-01-15", "sizing-targets.json", ())
+    kw = dict(day=DAY, reports={}, bought={})
+    got = destinations("brokerage", 1000.0, {}, _hh(), targets, {"AAPL": CHEAP}, held_after=frozenset({"AAPL"}), **kw)
+    assert [d[0] for d in got] == ["VOO"]
+    rows = {r.symbol: r for r in target_rows("brokerage", "brokerage", DAY, 1000.0, {}, _hh(), targets,
+                                             held_after=frozenset({"AAPL"}))}
+    assert rows["AAPL"].gate == "held" and rows["VOO"].gate is None

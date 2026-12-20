@@ -81,3 +81,55 @@ def test_find_snapshot_files(fixtures: Path):
     files = st.find_snapshot_files(fixtures / "snaptrade")
     assert [f.name for f in files] == ["live-positions-2026-01-10.json", "live-positions.json"]
     assert st.find_snapshot_files(fixtures / "nope") == []
+
+
+def test_positions_source_comes_from_the_file(fixtures: Path, tmp_path: Path):
+    data = json.loads((fixtures / "snaptrade" / "live-positions.json").read_text())
+    data["source"] = "plaid"
+    p = tmp_path / "live-positions.json"
+    p.write_text(json.dumps(data))
+    assert st.parse_positions(p).source == "plaid"
+    del data["source"]
+    p.write_text(json.dumps(data))
+    assert st.parse_positions(p).source == "snaptrade"
+
+
+def test_activity_source_per_row(tmp_path: Path):
+    rows = [{"tradeDate": "2026-01-05", "type": "CONTRIBUTION", "amount": 50, "accountLabel": "Sample Roth",
+             "source": "plaid"},
+            {"tradeDate": "2026-01-02T05:00:00Z", "type": "BUY", "symbol": "VTI", "units": 1, "amount": -10,
+             "accountLabel": "Sample Roth"}]
+    p = tmp_path / "live-activity.json"
+    p.write_text(json.dumps({"activities": rows}))
+    got = st.parse_activity(p)
+    assert [(r.trade_date, r.source) for r in got] == [("2026-01-05", "plaid"), ("2026-01-02", "snaptrade")]
+
+
+def test_a_transfer_and_a_contributions_tax_year(tmp_path):
+    from financial_data_collector.adapters import snaptrade as S
+    path = tmp_path / "live-activity.json"
+    path.write_text(json.dumps({"fetchedAt": "2026-12-02T13:00:00Z", "activities": [
+        {"tradeDate": "2026-01-05", "type": "CONTRIBUTION", "amount": 100, "accountLabel": "ROTH IRA",
+         "source": "plaid", "taxYear": "prior"},
+        {"tradeDate": "2026-01-06", "type": "CONTRIBUTION", "amount": 50, "accountLabel": "ROTH IRA", "source": "plaid"},
+        {"tradeDate": "2026-01-07", "type": "TRANSFER", "amount": 25, "accountLabel": "Individual - TOD",
+         "source": "plaid"}]}))
+    rows = S.parse_activity(path)
+    assert [(r.type, r.description) for r in rows] == [
+        ("contribution", "CONTRIBUTION PRIOR YEAR"), ("contribution", "CONTRIBUTION"), ("transfer", "TRANSFER")]
+
+
+def test_snaptrades_own_transfer_rows_stay_as_they_were_stored(tmp_path):
+    # The frozen SnapTrade history holds same-day +X / -X "TRANSFER" pairs inside one account (cash moving between
+    # its own pockets), stored as `other` since they arrived. Reading them as `transfer` now would store each a
+    # second time (the type is in the dedupe key) and call every pair a deposit and a withdrawal. Only Plaid's
+    # export, which writes Fidelity's "TRANSFERRED ..." as TRANSFER, is read as a transfer.
+    from financial_data_collector.adapters import snaptrade as S
+    path = tmp_path / "live-activity.json"
+    path.write_text(json.dumps({"fetchedAt": "2026-12-02T13:00:00Z", "activities": [
+        {"tradeDate": "2026-11-06", "type": "TRANSFER", "amount": 4000.0, "accountLabel": "Individual - TOD"},
+        {"tradeDate": "2026-11-06", "type": "TRANSFER", "amount": -4000.0, "accountLabel": "Individual - TOD",
+         "source": "snaptrade"}]}))
+    assert [(r.type, r.description, r.source) for r in S.parse_activity(path)] == [
+        ("other", "TRANSFER", "snaptrade"), ("other", "TRANSFER", "snaptrade")]
+    assert "TRANSFER" not in S.ACTIVITY_TYPES      # the live SnapTrade connection shares this map

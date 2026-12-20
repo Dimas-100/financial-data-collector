@@ -76,7 +76,7 @@ def test_score_row_refuses_an_unknown_status_or_band():
 def test_score_row_accepts_every_metric_and_a_band():
     for m in SCORE_METRICS:
         ScoreRow("AAA", "2026-10-29", m, 1.0, 10.0, "cheap", "ok", None, ("a",), ({"kind": "config"},))
-    assert len(SCORE_METRICS) == 20 and SCORE_METRICS[0] == "pe" and SCORE_METRICS[-1] == "week_vs_sector"
+    assert len(SCORE_METRICS) == 21 and SCORE_METRICS[0] == "pe" and SCORE_METRICS[-1] == "volatility_2y"
 
 
 def test_price_move_is_a_frozen_shape():

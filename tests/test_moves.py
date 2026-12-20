@@ -376,7 +376,10 @@ def test_engine_step_message_counts_moves(store, cfg):
     store.mark_benchmarks(["SPY"])
     _cover(store)
     rows, msg, status = sync._step_engine(store, cfg, progress=lambda d: None)
-    assert (rows, msg, status) == (6, "1 symbols, 4 scores (0 held), 2 moves; checks: 0 holds, 0 warnings, 0 errors; split: no targets file", "ok")
+    assert (rows, msg, status) == (7, "1 symbols, 5 scores (0 held), 2 moves; picks: no [scoreboard] benchmark; "
+                                      "scoreboard: no [scoreboard] go_live; figures: no tracking folder; "
+                                      "news log: 0 new; checks: 0 holds, 0 warnings, 0 errors; split: no targets file; "
+                                      "band record: 1 new of 1; checkpoints: 0 new", "ok")
 
 
 # ---- the sources test, over a full fixture --------------------------------------------------------------------------

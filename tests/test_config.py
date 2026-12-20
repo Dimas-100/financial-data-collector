@@ -290,3 +290,78 @@ def test_the_example_config_parses_and_names_the_sibling_files(tmp_path: Path):
     assert a.targets == (tmp_path / "../investing/config/sizing-targets.json").resolve()
     assert a.fund_holdings == (tmp_path / "../investing/fund_holdings").resolve()
     assert a.accounts == {}
+
+
+def test_scoreboard_defaults_are_unset(tmp_path: Path):
+    cfg = _alloc_cfg(tmp_path, "[paths]\n")                 # no [scoreboard] table: nothing is scored
+    assert cfg.scoreboard == C.ScoreboardSettings()
+    assert (cfg.scoreboard.go_live, cfg.scoreboard.benchmark) == (None, None)
+    example = tmp_path / "example"
+    example.mkdir()
+    C.init_project(example)                                 # the example's [scoreboard] keys are all commented out
+    assert C.load_config(example).scoreboard == C.ScoreboardSettings()
+    assert '# go_live = "YYYY-MM-DD"' in C.CONFIG_EXAMPLE and '# benchmark = "SPY"' in C.CONFIG_EXAMPLE
+
+
+def test_scoreboard_can_be_set(tmp_path: Path):
+    cfg = _alloc_cfg(tmp_path, '[scoreboard]\ngo_live = "2026-12-01"\nbenchmark = "spy"\n')
+    assert (cfg.scoreboard.go_live, cfg.scoreboard.benchmark) == ("2026-12-01", "SPY")
+
+
+def test_scoreboard_takes_a_bare_toml_date(tmp_path: Path):
+    assert _alloc_cfg(tmp_path, "[scoreboard]\ngo_live = 2026-12-01\n").scoreboard.go_live == "2026-12-01"
+
+
+@pytest.mark.parametrize("line, name", [
+    ('go_live = "2026/12/01"', "go_live"), ('benchmark = ""', "benchmark"), ("start = 1", "start"),
+    ('go_live = "2026-02-30"', "go_live"), ("go_live = 2026-12-01T10:00:00", "go_live"), ("go_live = 20261201", "go_live"),
+    ("benchmark = 5", "benchmark"), ('benchmark = "   "', "benchmark"),
+])
+def test_scoreboard_bad_values_are_refused(tmp_path: Path, line: str, name: str):
+    with pytest.raises(C.ConfigError, match=rf"\[scoreboard\].*{name}"):
+        _alloc_cfg(tmp_path, f"[scoreboard]\n{line}\n")
+
+
+def test_scoreboard_must_be_a_table(tmp_path: Path):
+    with pytest.raises(C.ConfigError, match=r"\[scoreboard\] must be a table"):
+        _alloc_cfg(tmp_path, "scoreboard = 5\n")
+
+
+# ---- [workbook]: where the workbooks go ----------------------------------------------------------------------
+
+def test_the_workbook_folder_is_outside_the_project_by_default(tmp_path: Path):
+    home = tmp_path / "AppData" / "Local"
+    assert C.default_workbook_dir({"LOCALAPPDATA": str(home)}) == home / "financial-data-collector" / "workbooks"
+    assert C.default_workbook_dir({"XDG_DATA_HOME": str(home)}) == home / "financial-data-collector" / "workbooks"
+    assert C.default_workbook_dir({}) == Path.home() / ".local" / "share" / "financial-data-collector" / "workbooks"
+    cfg = _alloc_cfg(tmp_path, "[paths]\n")                 # no [workbook] table: on, in the default folder
+    assert cfg.workbook.enabled is True and cfg.workbook.dir == C.default_workbook_dir()
+    assert tmp_path not in cfg.workbook.dir.parents         # never inside the project
+    assert C.Config.__dataclass_fields__["workbook"].default_factory() == C.WorkbookSettings(True, None)
+    example = tmp_path / "example"
+    example.mkdir()
+    C.init_project(example)                                 # the example names no folder either
+    assert C.load_config(example).workbook == cfg.workbook
+    assert "[workbook]" in C.CONFIG_EXAMPLE and "enabled = true" in C.CONFIG_EXAMPLE
+
+
+def test_the_workbook_folder_can_be_set_and_switched_off(tmp_path: Path, monkeypatch):
+    cfg = _alloc_cfg(tmp_path, '[workbook]\nenabled = false\ndir = "books"\n')
+    assert cfg.workbook == C.WorkbookSettings(enabled=False, dir=(tmp_path / "books").resolve())
+    away = tmp_path / "away"
+    monkeypatch.setenv("WORKBOOK_TEST_HOME", str(away))
+    literal = str(away / "w").replace("\\", "/")
+    assert _alloc_cfg(tmp_path, f'[workbook]\ndir = "{literal}"\n').workbook.dir == (away / "w").resolve()
+    named = _alloc_cfg(tmp_path, '[workbook]\ndir = "$WORKBOOK_TEST_HOME/w"\n')       # a variable in the path is read
+    assert named.workbook.dir == (away / "w").resolve() and named.workbook.enabled is True
+
+
+@pytest.mark.parametrize("line, name", [
+    ('enabled = "yes"', "enabled"), ("enabled = 1", "enabled"), ("dir = 5", "dir"), ('dir = "  "', "dir"),
+    ('folder = "x"', "folder"),
+])
+def test_workbook_bad_values_are_refused(tmp_path: Path, line: str, name: str):
+    with pytest.raises(C.ConfigError, match=rf"\[workbook\].*{name}"):
+        _alloc_cfg(tmp_path, f"[workbook]\n{line}\n")
+    with pytest.raises(C.ConfigError, match=r"\[workbook\] must be a table"):
+        _alloc_cfg(tmp_path, "workbook = 5\n")

@@ -21,12 +21,20 @@ from ..models import SCORE_METRICS
 from ..store import Store
 from .findings import Finding
 
-__all__ = ["CHECKS", "Check", "CheckContext", "CheckReport", "Finding", "run_check"]
+__all__ = ["ALL_LINES", "CHECKS", "Check", "CheckContext", "CheckReport", "Finding", "STATEMENT_CHECKS", "run_check"]
+
+# The statement-line checks (`check/lines.py` and the own-name warnings beside it). Only they may name a line item, or
+# ALL_LINES for every line item of a period, as a finding's field, and only with a date_to: company_lines and
+# statement_lines (0057) blank by those fields, the valuation views and the engine never do, and a dated finding can
+# never cover today's valuation row. They may name nothing else ('*' would reach valuation_daily and move the bands).
+STATEMENT_CHECKS = frozenset({"repeats", "scale", "years", "arithmetic", "coverage", "annual"})
+ALL_LINES = "lines:*"
 
 
 @dataclass
 class CheckContext:
-    """What a check is given. `outside` is an `outside.OutsideSource` (`quote(symbol, on)` and `figures(symbol)`);
+    """What a check is given. `outside` is an `outside.OutsideSource` (`quote(symbol, on)`, `figures(symbol)` and
+    `annual(symbol)`);
     `run_check` builds the real one only when a check first uses it."""
     store: Store
     cfg: Config
@@ -56,6 +64,9 @@ class _LazyOutside:
     def figures(self, symbol: str) -> Any:
         return self._get().figures(symbol)
 
+    def annual(self, symbol: str) -> Any:
+        return self._get().annual(symbol)
+
 CHECKS: dict[str, Check] = {}      # name -> check; the checks register themselves here
 
 
@@ -81,8 +92,10 @@ def run_check(cfg: Config, *, fetch: http.Fetch = http.fetch, outside: Any = Non
     """Run the registered checks (or just `only`), record the run and its findings. A check that raises is
     reported in `errors` and leaves its own open findings as they were; the others still run. That covers what a
     check returns too: anything but a list of Findings under its own name, each naming a valuation_daily column
-    (or "*", "score:<metric>" for a score, "proposal:<id>" for a split proposal), is that check's error. Pass `store` to
-    use a connection that is already open (the sync does); otherwise one is opened and closed here."""
+    (or "*", "score:<metric>" for a score, "proposal:<id>" for a split proposal), is that check's error; a
+    statement-line check (STATEMENT_CHECKS) instead names a line item or ALL_LINES, always with a date_to, and no
+    other check may. Pass `store` to use a connection that is already open (the sync does); otherwise
+    one is opened and closed here."""
     now = now or datetime.now(timezone.utc)
     names = list(CHECKS)
     if only:
@@ -101,6 +114,8 @@ def run_check(cfg: Config, *, fetch: http.Fetch = http.fetch, outside: Any = Non
         holds = warns = 0
         errors: list[str] = []
         fields = set(st.check_valuation_columns()) | {"*"} | {"score:" + m for m in SCORE_METRICS}
+        line_fields = st.check_line_item_names() | {ALL_LINES}   # a statement-line finding's (company_lines and
+        #                                                          statement_lines blank by it)
         proposal_field = re.compile(r"proposal:[0-9]+")      # a split proposal, by id (the `split` check)
         for name in names:
             try:
@@ -113,10 +128,18 @@ def run_check(cfg: Config, *, fetch: http.Fetch = http.fetch, outside: Any = Non
                         raise TypeError(f"returned a {type(f).__name__}, not a Finding")
                     if f.check_name != name:
                         raise ValueError(f"returned a finding for check {f.check_name!r}")
-                    if f.field not in fields and not proposal_field.fullmatch(f.field):
+                    if name in STATEMENT_CHECKS:
+                        if f.field not in line_fields:
+                            raise ValueError(f"returned a finding for {f.field!r}, which is not a line item or "
+                                             f"{ALL_LINES!r}: a statement-line check names nothing else")
+                        if f.date_to is None:
+                            raise ValueError(f"returned a finding for {f.field!r} with no date_to: a statement-line "
+                                             "finding covers only the period ends it names")
+                    elif f.field not in fields and not proposal_field.fullmatch(f.field):
                         # a hold names a column the view can blank; anything else blanks nothing
                         raise ValueError(f"returned a finding for {f.field!r}, which is not a valuation_daily column, '*', "
-                                         "'score:<metric>' or 'proposal:<id>'")
+                                         "'score:<metric>' or 'proposal:<id>' (a line item is a statement-line "
+                                         "check's alone)")
                 st.check_record(name, found, stamp)     # one transaction: an error leaves its findings as they were
             except Exception as e:      # one broken check must not hide the others; its findings stay as they were
                 # the text reaches check_runs.error and the sync's message: no key or agent may ride along
@@ -138,4 +161,4 @@ def run_check(cfg: Config, *, fetch: http.Fetch = http.fetch, outside: Any = Non
             st.close()
 
 
-from . import offline, filings, outside as outside_mod, engine, split  # noqa: E402,F401  (register the checks in CHECKS; last, because they import from here)
+from . import offline, filings, outside as outside_mod, lines, engine, split  # noqa: E402,F401  (register the checks in CHECKS; last, because they import from here)

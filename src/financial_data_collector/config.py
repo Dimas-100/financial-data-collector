@@ -1,11 +1,15 @@
 """config.toml (paths, cadences) + .env (secrets). Both gitignored; examples committed."""
 from __future__ import annotations
 
+import csv
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
+from typing import Mapping
 
 from dotenv import dotenv_values
 
@@ -58,6 +62,17 @@ figure_warn = 0.15                 # a figure (EPS, market cap, revenue, free ca
 figure_hold = 0.40                 # ... by more than this: hold that figure
 close_warn_days = 2                # the newest final close is this many trading days old: warn
 close_hold_days = 5                # ... this many: hold the symbol's values
+repeat_min = 1000000               # repeats: an annual income or cash-flow line the same to the dollar, this big or bigger,
+repeat_years = 3                   # ... in this many consecutive years or more is held (never dividends_paid or balances)
+scale_factor = 500                 # scale: an annual line this many times smaller or larger than both its neighbors is held,
+scale_neighbors = 3                # ... when the neighbors are within this many times of each other (never a zero)
+arithmetic_tolerance = 0.01        # arithmetic: held and candidate names, newest 10 years: gross profit against revenue less
+                                   # ... cost of revenue, total assets against liabilities plus equity, this far apart warns
+annual_warn = 0.02                 # annual: held and candidate names: the newest annual revenue, net income and operating
+                                   # ... cash flow this far from Yahoo's warns (never holds; another currency is a note)
+# [check.coverage_skip]            # coverage: core line items a company never reports, by symbol, so they do not warn
+# XYZ = ["capex"]                  # ... (banks, insurers and real estate, SIC 6000-6799, are spared gross_profit and
+                                   # ... operating_income without a line here); an item that is not a line item is an error
 
 [engine]                           # the valuation engine (fdc sync's engine step: no network, no AI); these are the defaults
 history_years = 5                  # a score's percentile is against this many years of the symbol's own daily history
@@ -91,6 +106,25 @@ max_wait_weeks = 4                 # held-back money that has waited this many w
 
 [share_classes]                    # per-share figures a company states for one class only (SEC facts carry no class split)
 # "XYZ.B" = { per = "XYZ.A", ratio = 1500 }   # ratio = how many XYZ.B make one XYZ.A; EPS is divided, shares multiplied
+
+[scoreboard]                       # owner-only, both: nothing is scored against a benchmark until they are set
+# go_live = "YYYY-MM-DD"
+# benchmark = "SPY"
+
+[news]                             # the news log (fdc sync's engine step): filings and headlines of the tracked names, kept
+# Tier 1 outlets, by name, in any case; every other outlet is Tier 2. A company's own 8-Ks are Primary, and so are its
+# releases on a press-release wire (Business Wire, PR Newswire, GlobeNewswire) or SEC's site, whatever this list says.
+# The headline feed names an outlet by its web address: for these ten it is read as the outlet (reuters.com is
+# Reuters), and an address may be listed too ("example.org"). These are the defaults.
+tier1 = ["Reuters", "Bloomberg", "The Wall Street Journal", "Financial Times", "Associated Press", "CNBC", "Barron's", "MarketWatch", "The New York Times", "Axios"]
+
+[workbook]                         # one Excel workbook per name (<SYMBOL>.xlsx), rebuilt by fdc sync's last step; never read back
+enabled = true
+# dir = "D:/somewhere/workbooks"   # where they go; the default is %LOCALAPPDATA%/financial-data-collector/workbooks, outside every repo
+
+[filings]                          # SEC periodic reports (10-K, 10-Q, 20-F, 40-F, HTML 6-K) as filed, saved once each by fdc sync's filings step
+enabled = true
+# dir = "D:/somewhere/filings"     # where the documents go; the default is %LOCALAPPDATA%/financial-data-collector/filings, outside every repo
 """
 
 ENV_EXAMPLE = """# Copy to .env (gitignored). Values are never logged.
@@ -101,6 +135,10 @@ TIINGO_API_TOKEN=
 # Optional: FRED key for economic numbers (inflation, the Fed's rate, the 10-year, unemployment). Free at
 # fred.stlouisfed.org (My Account, API Keys). Without it the macro step is skipped.
 FRED_API_KEY=
+# Optional: an Alpaca key pair for `fdc news` (the news feed and intraday price snapshots). Without it the
+# news poll is skipped. Any Alpaca account works; a paper account's key can't move money.
+APCA_API_KEY_ID=
+APCA_API_SECRET_KEY=
 # A connection (fdc connect) keeps its key in your computer's key store. Only on a computer without one
 # does fdc connect write it here instead (never paste a key here yourself unless there is no key store):
 # FDC_SNAPTRADE_CLIENT_ID=
@@ -136,6 +174,13 @@ class CheckSettings:
     figure_hold: float = 0.40
     close_warn_days: int = 2
     close_hold_days: int = 5
+    repeat_min: float = 1_000_000.0      # the statement-line checks (check/lines.py)
+    repeat_years: int = 3
+    scale_factor: float = 500.0
+    scale_neighbors: float = 3.0
+    arithmetic_tolerance: float = 0.01   # the own-name warnings (check/lines.py arithmetic, check/outside.py annual)
+    annual_warn: float = 0.02
+    coverage_skip: dict[str, tuple[str, ...]] = field(default_factory=dict)   # symbol -> core items it never reports
 
 
 @dataclass(frozen=True)
@@ -176,6 +221,66 @@ class AllocationSettings:
 
 
 @dataclass(frozen=True)
+class ScoreboardSettings:
+    """The owner's two scoreboard settings (config [scoreboard]); None until config.toml sets them, and nothing is
+    scored against a benchmark without them. `go_live` is the day the picks start counting (YYYY-MM-DD), `benchmark`
+    the symbol every pick, every journal call and the whole account are measured against (collected like a
+    [benchmarks] symbol)."""
+    go_live: str | None = None
+    benchmark: str | None = None
+
+
+DEFAULT_TIER1 = ("Reuters", "Bloomberg", "The Wall Street Journal", "Financial Times", "Associated Press", "CNBC",
+                 "Barron's", "MarketWatch", "The New York Times", "Axios")
+
+
+@dataclass(frozen=True)
+class NewsSettings:
+    """The news log's one setting (config [news]): `tier1`, the outlets whose stories are logged as Tier 1, by name
+    (an entry may also be a web address, `example.org`). Every other outlet is Tier 2; the default is the owner's
+    list of ten."""
+    tier1: tuple[str, ...] = DEFAULT_TIER1
+
+
+@dataclass(frozen=True)
+class WorkbookSettings:
+    """The workbooks' two settings (config [workbook]): `enabled` (true unless config.toml says otherwise) and `dir`,
+    the folder one `<SYMBOL>.xlsx` per name is written to. `load_config` fills `dir` with `default_workbook_dir()`
+    when config.toml names none; a Config built by hand has None, and then nothing is written."""
+    enabled: bool = True
+    dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class FilingsSettings:
+    """The filings step's two settings (config [filings]): `enabled` (true unless config.toml says otherwise) and `dir`,
+    the folder the primary documents are saved to. `load_config` fills `dir` with `default_filings_dir()` when
+    config.toml names none; a Config built by hand has None, and then the step does nothing."""
+    enabled: bool = True
+    dir: Path | None = None
+
+
+def default_filings_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Where the filings go when config.toml names no folder: `financial-data-collector/filings` under %LOCALAPPDATA%
+    (Windows), else under $XDG_DATA_HOME, else under ~/.local/share. Outside every repo: the documents are large.
+    `env` is the environment read (this process's when None)."""
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA") or env.get("XDG_DATA_HOME")
+    home = Path(base) if base else Path.home() / ".local" / "share"
+    return home / "financial-data-collector" / "filings"
+
+
+def default_workbook_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Where the workbooks go when config.toml names no folder: `financial-data-collector/workbooks` under
+    %LOCALAPPDATA% (Windows), else under $XDG_DATA_HOME, else under ~/.local/share. Outside every repo: a workbook
+    holds the owner's own trades. `env` is the environment read (this process's when None)."""
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA") or env.get("XDG_DATA_HOME")
+    home = Path(base) if base else Path.home() / ".local" / "share"
+    return home / "financial-data-collector" / "workbooks"
+
+
+@dataclass(frozen=True)
 class Benchmarks:
     """The yardsticks a move is measured against: one fund for the whole market and one per sector."""
     market: str = "SPY"
@@ -212,10 +317,17 @@ class Config:
     allocation: AllocationSettings = field(default_factory=AllocationSettings)
     benchmarks: Benchmarks = field(default_factory=Benchmarks)
     fund_proxies: dict[str, str] = field(default_factory=dict)
+    scoreboard: ScoreboardSettings = field(default_factory=ScoreboardSettings)
+    news: NewsSettings = field(default_factory=NewsSettings)
+    workbook: WorkbookSettings = field(default_factory=WorkbookSettings)
+    filings: FilingsSettings = field(default_factory=FilingsSettings)
     tiingo_token: str | None = None
     fred_api_key: str | None = None
     sec_user_agent: str | None = None
+    apca_key_id: str | None = None        # Alpaca (`fdc news`): the news feed and price snapshots
+    apca_secret: str | None = None
     investing_dir: Path | None = None
+    investing_named: bool = False         # config.toml itself gives `[sources.investing] content_dir` (not the default)
     export_cockpit: bool = False
     export_dir: Path | None = None
 
@@ -295,7 +407,40 @@ def _check_settings(raw: object, cfg_path: Path) -> CheckSettings:
     for warn, hold in (("price_warn", "price_hold"), ("figure_warn", "figure_hold")):
         if values[warn] > values[hold]:
             raise ConfigError(f"{cfg_path}: [check] {warn} must not be more than {hold}")
+    v = raw.get("repeat_years", defaults.repeat_years)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 2:
+        raise ConfigError(f"{cfg_path}: [check] repeat_years must be a whole number of years, 2 or more")
+    values["repeat_years"] = v
+    for name, ok, words in (("repeat_min", lambda x: x > 0, "above 0"), ("scale_factor", lambda x: x > 1, "above 1"),
+                            ("scale_neighbors", lambda x: x >= 1, "1 or more"),
+                            ("arithmetic_tolerance", lambda x: x > 0, "above 0"),
+                            ("annual_warn", lambda x: x > 0, "above 0")):
+        v = raw.get(name, getattr(defaults, name))
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not ok(v):
+            raise ConfigError(f"{cfg_path}: [check] {name} must be a number {words}")
+        values[name] = float(v)
+    skip = raw.get("coverage_skip", {})
+    if not isinstance(skip, dict):
+        raise ConfigError(f'{cfg_path}: [check.coverage_skip] must be a table of SYMBOL = ["line_item", ...]')
+    values["coverage_skip"] = {}
+    for symbol, items in skip.items():
+        if not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items):
+            raise ConfigError(f'{cfg_path}: [check.coverage_skip] "{symbol}" must be a list of line item names')
+        known = _line_item_names()
+        for item in items:
+            if item.strip() not in known:
+                raise ConfigError(f'{cfg_path}: [check.coverage_skip] "{symbol}": "{item.strip()}" is not a line item '
+                                  "(seeds/concept_map.csv names them)")
+        values["coverage_skip"][str(symbol).strip().upper()] = tuple(i.strip() for i in items)
     return CheckSettings(**values)
+
+
+def _line_item_names() -> frozenset[str]:
+    """The line items the concept map names: the only items `coverage` reads, so a skip naming anything else is a typo
+    that would leave its warning open."""
+    path = Path(__file__).parent / "seeds" / "concept_map.csv"
+    with path.open(encoding="utf-8", newline="") as fh:
+        return frozenset(row["line_item"] for row in csv.DictReader(fh))
 
 
 ENGINE_PERCENTILES = ("cheap_percentile", "premium_percentile")      # percent, 25 = the 25th percentile
@@ -428,6 +573,85 @@ def _fund_proxies(raw: object, cfg_path: Path) -> dict[str, str]:
     return out
 
 
+_CALENDAR_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")      # date.fromisoformat alone also takes week dates
+
+
+def _scoreboard_settings(raw: object, cfg_path: Path) -> ScoreboardSettings:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{cfg_path}: [scoreboard] must be a table")
+    unknown = sorted(set(raw) - {"go_live", "benchmark"})
+    if unknown:
+        raise ConfigError(f"{cfg_path}: [scoreboard] has no setting {', '.join(unknown)}")
+    go_live = raw.get("go_live")
+    if go_live is not None:
+        if isinstance(go_live, date) and not isinstance(go_live, datetime):     # a bare TOML date: 2026-12-01
+            go_live = go_live.isoformat()
+        ok = isinstance(go_live, str) and _CALENDAR_DATE.fullmatch(go_live)
+        try:
+            ok = bool(ok) and date.fromisoformat(go_live) is not None
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ConfigError(f'{cfg_path}: [scoreboard] go_live must be a date written "YYYY-MM-DD"')
+    benchmark = raw.get("benchmark")
+    if benchmark is not None:
+        if not isinstance(benchmark, str) or not canonical(benchmark):
+            raise ConfigError(f'{cfg_path}: [scoreboard] benchmark must be a symbol, such as "SPY"')
+        benchmark = canonical(benchmark)
+    return ScoreboardSettings(go_live=go_live, benchmark=benchmark)
+
+
+def _news_settings(raw: object, cfg_path: Path) -> NewsSettings:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{cfg_path}: [news] must be a table")
+    unknown = sorted(set(raw) - {"tier1"})
+    if unknown:
+        raise ConfigError(f"{cfg_path}: [news] has no setting {', '.join(unknown)}")
+    if "tier1" not in raw:
+        return NewsSettings()
+    listed = raw["tier1"]
+    if not isinstance(listed, list) or not all(isinstance(name, str) and name.strip() for name in listed):
+        raise ConfigError(f'{cfg_path}: [news] tier1 must be a list of outlet names, such as ["Reuters", "Bloomberg"]')
+    return NewsSettings(tier1=tuple(" ".join(name.split()) for name in listed))
+
+
+def _workbook_settings(raw: object, cfg_path: Path, root: Path) -> WorkbookSettings:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{cfg_path}: [workbook] must be a table")
+    unknown = sorted(set(raw) - {"enabled", "dir"})
+    if unknown:
+        raise ConfigError(f"{cfg_path}: [workbook] has no setting {', '.join(unknown)}")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{cfg_path}: [workbook] enabled must be true or false")
+    folder = raw.get("dir")
+    if folder is None:
+        return WorkbookSettings(enabled=enabled, dir=default_workbook_dir())
+    if not isinstance(folder, str) or not folder.strip():
+        raise ConfigError(f'{cfg_path}: [workbook] dir must be a folder, such as "D:/somewhere/workbooks"')
+    # A relative folder resolves against the config's folder, as every path here does; ~ and %NAME% are read.
+    return WorkbookSettings(enabled=enabled,
+                            dir=(root / Path(os.path.expandvars(folder.strip())).expanduser()).resolve())
+
+
+def _filings_settings(raw: object, cfg_path: Path, root: Path) -> FilingsSettings:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{cfg_path}: [filings] must be a table")
+    unknown = sorted(set(raw) - {"enabled", "dir"})
+    if unknown:
+        raise ConfigError(f"{cfg_path}: [filings] has no setting {', '.join(unknown)}")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{cfg_path}: [filings] enabled must be true or false")
+    folder = raw.get("dir")
+    if folder is None:
+        return FilingsSettings(enabled=enabled, dir=default_filings_dir())
+    if not isinstance(folder, str) or not folder.strip():
+        raise ConfigError(f'{cfg_path}: [filings] dir must be a folder, such as "D:/somewhere/filings"')
+    return FilingsSettings(enabled=enabled,
+                           dir=(root / Path(os.path.expandvars(folder.strip())).expanduser()).resolve())
+
+
 def load_config(root: Path) -> Config:
     root = Path(root)
     cfg_path = root / "config.toml"
@@ -474,10 +698,17 @@ def load_config(root: Path) -> Config:
         allocation=_allocation_settings(raw.get("allocation", {}), cfg_path, root),
         benchmarks=_benchmarks(raw.get("benchmarks", {}), cfg_path),
         fund_proxies=_fund_proxies(raw.get("fund_proxies", {}), cfg_path),
+        scoreboard=_scoreboard_settings(raw.get("scoreboard", {}), cfg_path),
+        news=_news_settings(raw.get("news", {}), cfg_path),
+        workbook=_workbook_settings(raw.get("workbook", {}), cfg_path, root),
+        filings=_filings_settings(raw.get("filings", {}), cfg_path, root),
         tiingo_token=_secret("TIINGO_API_TOKEN", dotenv),
         fred_api_key=_secret("FRED_API_KEY", dotenv),
         sec_user_agent=_secret("SEC_USER_AGENT", dotenv),
+        apca_key_id=_secret("APCA_API_KEY_ID", dotenv),
+        apca_secret=_secret("APCA_API_SECRET_KEY", dotenv),
         investing_dir=(root / investing_dir).resolve() if investing_dir else None,
+        investing_named=bool(investing_dir) and "content_dir" in investing,
         export_cockpit=bool(export.get("enabled", False)),
         export_dir=(root / export_dir).resolve() if export_dir else None,
     )

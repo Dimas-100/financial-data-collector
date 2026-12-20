@@ -23,6 +23,9 @@ NINE_MONTH_DAYS = (260, 280)
 _UNITS = {"duration": {"USD"}, "instant": {"USD"}, "per_share": {"USD/shares"}, "shares": {"shares"}}
 _DERIVABLE = {"duration"}
 _PERIODS = {"Q1", "Q2", "Q3", "FY"}
+# A concept that covers one part of a line, and the one that covers all of it: sales under contracts leave out what an
+# insurer collects in premiums, a bank in interest and a landlord in rent.
+_PART_OF = {("us-gaap", "RevenueFromContractWithCustomerExcludingAssessedTax"): ("us-gaap", "Revenues")}
 _ANNUAL_FORMS = ("10-K", "20-F", "40-F")  # amendments (10-K/A) start with the same prefix
 
 
@@ -56,6 +59,15 @@ def _pick(cands: list[tuple[int, Fact]]) -> Fact:
     return out
 
 
+def _whole(picked: Fact, cands: list[tuple[int, Fact]]) -> Fact:
+    """The figure for the whole line where the picked one covers a part of it (Berkshire's sales without its premiums).
+    Only a larger one: an old filing's gross-of-something total under the wider name is not taken for less."""
+    wider = _PART_OF.get((picked.taxonomy, picked.concept))
+    of = [(p, f) for p, f in cands if (f.taxonomy, f.concept) == wider]
+    whole = _pick(of) if of else picked
+    return whole if whole.value > picked.value else picked
+
+
 def _chosen(by_concept: dict[tuple[str, str], list[Fact]],
             rules: list[ConceptRule]) -> tuple[dict[tuple[str, str], Fact], dict[tuple[str, str], str]]:
     """Per (period_start, period_end): the winning fact, and when the period was first public."""
@@ -67,7 +79,7 @@ def _chosen(by_concept: dict[tuple[str, str], list[Fact]],
             # fiscal period; they must never outrank the 10-K/10-Q that reported them.
             if f.unit in units and f.fp in _PERIODS:
                 cands.setdefault((f.period_start, f.period_end), []).append((r.priority, f))
-    chosen = {k: _pick(v) for k, v in cands.items()}
+    chosen = {k: _whole(_pick(v), v) for k, v in cands.items()}
     first = {k: min(f.filed for _, f in v) for k, v in cands.items()}
     return chosen, first
 
@@ -271,4 +283,26 @@ def rebuild(facts: list[Fact], rules: list[ConceptRule]) -> list[LineItem]:
         else:
             keep = li if (li.filed, li.accn) > (old.filed, old.accn) else old
             unique[key] = replace(keep, first_filed=min(old.first_filed, li.first_filed))
-    return list(unique.values())
+    return list(unique.values()) + _computed_gross_profit(unique)
+
+
+def _computed_gross_profit(rows: dict[tuple[str, str, str], LineItem]) -> list[LineItem]:
+    """Gross profit is revenue less cost of revenue by definition. A filer that tags both lines but no GrossProfit
+    (Lilly, Waste Management, Amazon) gets one computed per period, marked derived, its `concept` the cost line's
+    (the subtracted input's, as `statement_lines` names a computed row). A filed GrossProfit always stands. Nothing is
+    computed from inputs that do not fit: no revenue, a negative cost (a tagging or differencing error), or lines
+    that cover different days. `filed` / `accn` are the later input's; `first_filed` the later of the two, since the
+    figure was public only once both lines were. Operating income is deliberately NOT computed this way: no
+    identity from filed lines holds across filers (see docs/statements.md, `statement_lines`)."""
+    out: list[LineItem] = []
+    for (item, kind, end), rev in rows.items():
+        if item != "revenue" or ("gross_profit", kind, end) in rows:
+            continue
+        cost = rows.get(("cost_of_revenue", kind, end))
+        if cost is None or rev.value <= 0 or cost.value < 0 or cost.period_start != rev.period_start:
+            continue
+        later = cost if (cost.filed, cost.accn) > (rev.filed, rev.accn) else rev
+        out.append(LineItem("gross_profit", kind, rev.period_start, end, rev.fiscal_year, rev.fiscal_quarter,
+                            rev.value - cost.value, cost.concept, later.filed, later.accn, True,
+                            max(rev.first_filed, cost.first_filed)))
+    return out

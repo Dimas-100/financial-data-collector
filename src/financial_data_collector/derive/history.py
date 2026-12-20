@@ -11,6 +11,7 @@ from datetime import date, timedelta
 
 from ..store import Store
 from ..symbols import is_money_market
+from .adjust import traded_closes
 
 UNIT_TYPES = {"buy", "sell", "reinvest", "transfer", "other"}
 EPS = 1e-9
@@ -172,7 +173,7 @@ def _without_reversals(found: list[tuple]) -> list[tuple]:
 SPLIT_DAYS = 7                # a split's new shares filed as a transaction land within a week of the ex-date
 
 
-def _split_recorded(txs: list[dict], symbol: str, ex_date: str, new_shares: float) -> bool:
+def split_recorded(txs: list[dict], symbol: str, ex_date: str, new_shares: float) -> bool:
     """Whether the records carry a split's new shares as a row of their own (Fidelity files them as a
     distribution), dated within SPLIT_DAYS of the ex-date."""
     ex = date.fromisoformat(ex_date)
@@ -183,6 +184,9 @@ def _split_recorded(txs: list[dict], symbol: str, ex_date: str, new_shares: floa
                 and abs(units - new_shares) <= max(1e-6, 1e-4 * abs(new_shares))):
             return True
     return False
+
+
+_split_recorded = split_recorded          # the name it had while only the replay used it
 
 
 def _landed(rows: list[_Row], unexplained: float, guess: list[bool]) -> list[bool]:
@@ -356,7 +360,7 @@ def replay(transactions: list[dict], snapshots: dict[tuple[str, int], dict[str, 
                 for sym in set(units) | set(units_before):
                     before = units_before.get(sym, 0.0)
                     factor = split_since(sym, day_before, d)
-                    if factor != 1.0 and _split_recorded(mine, sym, d, before * (factor - 1)):
+                    if factor != 1.0 and split_recorded(mine, sym, d, before * (factor - 1)):
                         factor = 1.0      # the records carry the new shares themselves; that row explains them
                     expected = before * factor + sum(r.units for r in applied if r.symbol == sym)
                     extra = units.get(sym, 0.0) - expected
@@ -392,8 +396,11 @@ def rebuild(store: Store) -> dict[str, int]:
                 continue
             t = dict(t, symbol=None)
         txs.append(t)
+    # every close on its traded basis (a yfinance close fetched after a split carries it already), as the units are:
+    # the replay's splits act on the units, never on a close
+    closes = {symbol: [(b[0], b[1]) for b in traded_closes(bars)] for symbol, bars in store.bars_by_symbol().items()}
     result = replay(txs, store.snapshot_units(), store.snapshot_cash(),
-                    store.closes_by_symbol(), store.trading_calendar(), fetch_times=store.snapshot_fetch_times(),
+                    closes, store.trading_calendar(), fetch_times=store.snapshot_fetch_times(),
                     splits=store.splits_by_symbol())
     return {
         "holdings_daily": store.replace_rows("holdings_daily", HOLDINGS_COLUMNS, result.holdings),

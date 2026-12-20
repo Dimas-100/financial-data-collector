@@ -146,6 +146,17 @@ def test_sector_spread_is_the_share_of_the_brokerage_sitting_in_the_wrong_sector
     assert "Technology is furthest from plan: 50.0% held against 21.0% planned" in (row.note or "")
 
 
+def test_waiting_cash_is_no_sector_breach():
+    """Found live 2026-12-02: a deposit waiting in the cash fund read as 'unclassified', the worst sector, so the
+    spread said move money while the plan's own rule says cash waits. Sectors are measured over what is invested;
+    the note says how much waits."""
+    plain = _rows()["sector_spread"]
+    waiting = _rows(brokerage=dataclasses.replace(_brokerage(), cash=1000.0))["sector_spread"]
+    assert waiting.value == pytest.approx(plain.value)
+    assert "unclassified" not in (waiting.note or "")
+    assert "$1,000 waiting in cash is left out: it is in no sector." in (waiting.note or "")
+
+
 def test_sector_spread_spreads_a_fund_by_its_published_sector_map():
     """SCHD is 40% of this brokerage and half of it is Technology, so Technology reads 50% held, not MSFT's 30%."""
     assert "Technology is furthest from plan: 50.0% held" in (_rows()["sector_spread"].note or "")
@@ -523,11 +534,43 @@ def test_an_account_whose_snapshot_is_behind_the_others_is_named_in_every_note()
         assert "roth" in row.note and "2026-09-30" in row.note, key
 
 
-def test_a_plan_shorter_than_three_names_still_says_it_does_not_add_up():
-    """The short-plan branch is exactly where a line is missing, so it is the last place to drop the warning."""
-    row = _rows(plan={"MSFT": 8.0})["top_three"]
-    assert row.line_pct is None
-    assert "add up to 8%" in row.note
+def test_a_plan_under_one_hundred_is_not_flagged():
+    assert "add up to" not in _rows(plan={"MSFT": 8.0})["top_three"].note
+
+
+def test_a_plan_over_one_hundred_is_flagged():
+    assert "add up to 110%, over 100%" in _rows(plan=dict(PLAN, ZZZZ=10.0))["top_three"].note
+
+
+def test_a_plan_summing_to_exactly_one_hundred_is_not_flagged_and_keeps_its_figures():
+    rows = _rows()
+    assert sum(PLAN.values()) == 100.0
+    assert all("add up to" not in r.note and "not yet assigned" not in r.note for r in rows.values())
+    assert rows["sector_spread"].value == pytest.approx(54.0)
+    assert rows["top_three"].line_pct == pytest.approx(32.0)             # 14 + 9 + 9, as written
+
+
+def test_a_plan_under_one_hundred_keeps_its_lines_as_stated_and_adds_no_sum_note():
+    plan = {"MSFT": 30.0, "NVDA": 20.0, "LLY": 10.0, "AMZN": 5.0}
+    rows = _rows(plan=plan)
+    assert rows["top_three"].line_pct == pytest.approx(60.0)
+    assert "add up to" not in rows["top_three"].note and "add up to" not in rows["ai_capex"].note
+    assert "add up to" not in rows["sector_spread"].note
+
+
+def test_sector_spread_with_a_plan_summing_to_one_hundred_is_the_old_half_gap():
+    book = E.Book(held={"MSFT": 800.0, "LLY": 200.0}, cash=0.0, funds=frozenset(), look_through={}, coverage={})
+    row = _rows(brokerage=book, plan={"MSFT": 40.0, "LLY": 60.0})["sector_spread"]
+    assert row.value == pytest.approx(40.0)                  # half of |80-40| + |20-60|
+    assert "not yet assigned" not in row.note and "add up to" not in row.note
+
+
+def test_sector_spread_with_unassigned_room_counts_only_the_plans_shortfall():
+    book = E.Book(held={"MSFT": 800.0, "LLY": 200.0}, cash=0.0, funds=frozenset(), look_through={}, coverage={})
+    row = _rows(brokerage=book, plan={"MSFT": 40.0, "LLY": 30.0})["sector_spread"]
+    assert row.value == pytest.approx(10.0)                     # Health Care 30 planned, 20 held; today's rule: 22.86
+    assert "30% of the plan is not yet assigned" in row.note
+    assert "Technology is furthest from plan: 80.0% held against 40.0% planned" in row.note
 
 
 def test_a_stale_account_is_named_from_the_warehouse_itself(store: Store, tmp_path: Path):

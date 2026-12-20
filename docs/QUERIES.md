@@ -85,6 +85,18 @@ SELECT as_of_date, total, fidelity_total, basis FROM portfolio_daily_full ORDER 
 SELECT symbol, date, span, ROUND(move * 100, 1) AS pct, triggers, json_extract(causes, '$[0].text') AS first_cause
 FROM price_moves WHERE date >= date('now', '-1 month') ORDER BY date DESC, move;
 
+-- one name's close beside its 52-week high and low, day by day (the range is on each day's share basis; a held
+-- close is in no range)
+SELECT p.date, p.close, r.high_52w, r.low_52w
+FROM prices p JOIN price_range_52w r ON r.symbol = p.symbol AND r.date = p.date
+WHERE p.symbol = 'AAPL' AND p.final = 1 AND p.date >= date('now', '-1 year') ORDER BY p.date;
+
+-- each earnings report of a name with the session that first traded on it, that close's move from the close
+-- before and the market fund's between the same two days (blank only when a close is missing or held)
+SELECT report_date, time_of_day, reaction_date, ROUND(move * 100, 1) AS move_pct,
+       ROUND(market_move * 100, 1) AS market_pct
+FROM earnings_reactions WHERE symbol = 'AAPL' ORDER BY report_date DESC;
+
 -- realized gains by year
 SELECT substr(sell_date, 1, 4) AS year, SUM(gain) AS gain, SUM(cost_known = 0) AS sales_with_unknown_cost
 FROM realized_gains GROUP BY 1 ORDER BY 1;
@@ -137,6 +149,87 @@ FROM allocation_proposals p, json_each(p.parts) x WHERE p.status IN ('open', 'he
 
 -- every holding's overall band (blank while a hold covers a score that decided it)
 SELECT symbol, date, band, reasons, hold_ids FROM holding_bands ORDER BY symbol;
+
+-- the band record: one symbol's band day by day, as it was first shown (never recomputed), its P/E that day, and
+-- the rules version and [engine] thresholds it was made under
+SELECT date, held, band, reasons, agreed, counted, hold_ids,
+       json_extract(measures, '$.pe.value') AS pe, json_extract(measures, '$.pe.percentile_5y') AS pe_percentile,
+       rules_version, cheap_percentile, premium_percentile, history_years, recorded_at
+FROM band_history WHERE symbol = 'AAPL' ORDER BY date;
+
+-- one company's last eight quarters of revenue, free cash flow (computed), cash and long-term debt, from its
+-- filings: `derived` 1 marks a quarter differenced from year-to-date or full-year facts, not filed as such, and
+-- `concept` is the XBRL concept read (a computed row: the one subtracted)
+SELECT period_end, fiscal_year, fiscal_quarter, line_item, value, computed, derived, concept, filed, accn
+FROM statement_lines
+WHERE symbol = 'AAPL' AND period_kind = 'quarter' AND line_item IN ('revenue', 'fcf', 'cash', 'long_term_debt')
+  AND period_end IN (SELECT DISTINCT period_end FROM statement_lines WHERE symbol = 'AAPL'
+                     AND period_kind = 'quarter' ORDER BY period_end DESC LIMIT 8)
+ORDER BY period_end, line_item;
+
+-- one company's own reported figures, newest first (current rows only; guidance has low / high and no value), and
+-- (a company is in these two views only once you have made your own call on it: a journal line, or your plan)
+-- its falsifier watch: the newest value, or year-over-year growth in percent, its distance from the threshold (in
+-- the same unit) and, of the periods measured (`counted`), those past it (`beyond`)
+SELECT period_end, period, label, kind, value, low, high, unit, source, checked
+FROM company_figures WHERE symbol = 'AAPL' ORDER BY period_end DESC, metric;
+SELECT falsifier, label, basis, comparison, threshold, stated, latest_period, latest_value, distance, beyond, counted,
+       quarters, status
+FROM falsifier_watch WHERE symbol = 'AAPL' ORDER BY position;
+-- and your own "working if" bars, in your words, measured the same way
+SELECT reason, label, basis, comparison, threshold, his_bar, latest_period, latest_value, distance, beyond, counted,
+       quarters, status
+FROM reason_watch WHERE symbol = 'AAPL' ORDER BY position;
+-- and every measured period of one watch, oldest first, for a chart: its value on the entry's basis (in the
+-- threshold's unit) and whether it meets the bar (kind 'falsifier' for falsifier_watch, 'reason' for reason_watch;
+-- position is the watch row's). A period that cannot be measured on the basis has no row.
+SELECT p.period_end, p.period, p.value, p.meets, w.threshold, w.comparison, w.unit
+FROM watch_points p JOIN falsifier_watch w ON w.symbol = p.symbol AND w.position = p.position
+WHERE p.symbol = 'ACME' AND p.kind = 'falsifier' AND p.position = 1 ORDER BY p.period_end, p.period;
+
+-- key metrics: each measure's why, the rivals the plan names with their notes, and the share among the named
+-- companies by quarter (never a market share: title it with the names), each company's own growth beside it
+SELECT position, label, unit, why FROM ledger_metrics WHERE symbol = 'ACME' ORDER BY position;
+SELECT peer, kind, own_label, peer_lines, note FROM ledger_peers WHERE symbol = 'ACME' ORDER BY position;
+SELECT period, peer, own_value, own_unit, peer_value, peer_unit, fx_series, fx_rate, share, own_growth, peer_growth,
+       status
+FROM peer_comparison WHERE symbol = 'ACME' AND kind = 'share' ORDER BY peer, period_end;
+-- outside reports, labelled outside and never checked, as investing's page shows them
+SELECT topic, outlet, published, claim, value, unit, address FROM outside_reports
+WHERE symbol = 'ACME' AND shown = 1 ORDER BY topic, published DESC;
+
+-- the news log: one name's filings and headlines of the last 30 days, the company's own filings and releases
+-- first, then the Tier 1 outlets, then the rest, newest first within each (a record: rows are never rewritten,
+-- and a wire story stays after the wire's own 14 days; a name you sold out of is logged until 90 days after its
+-- exit was DECIDED, not after it was closed or the last share sold, and then no longer)
+SELECT date, tier, outlet_name, headline, url, accession, items, amended
+FROM news_log WHERE symbol = 'AAPL' AND date >= date('now', '-30 days')
+ORDER BY CASE tier WHEN 'primary' THEN 0 WHEN 'tier1' THEN 1 ELSE 2 END, date DESC, id DESC;
+
+-- a quarter's events for one name: its 8-Ks and releases, and what the Tier 1 outlets reported, oldest first
+SELECT date, tier, outlet_name, headline, url, accession
+FROM news_log WHERE symbol = 'AAPL' AND tier IN ('primary', 'tier1') AND date BETWEEN '2026-07-01' AND '2026-09-30'
+ORDER BY date, id;
+
+-- the checkpoints of one name, oldest first: each decision with what was shown that day (a record: never rewritten
+-- or recomputed; band is blank when the band record had no row for the close's day)
+SELECT event_date, event, close, close_date, high_52w, low_52w, band, pe, weight, target, maximum, tier
+FROM checkpoints WHERE symbol = 'AAPL' ORDER BY event_date, seen_at;
+
+-- then and now: each checkpoint of a name beside the newest close and the band shown today
+SELECT c.event_date, c.event, c.close AS close_then, v.close AS close_now, c.band AS band_then, b.band AS band_now
+FROM checkpoints c
+LEFT JOIN valuation_latest v ON v.symbol = c.symbol
+LEFT JOIN holding_bands b ON b.symbol = c.symbol
+WHERE c.symbol = 'AAPL' ORDER BY c.event_date;
+
+-- one measure's percentile at a checkpoint, and a tracked figure's value there (both are JSON columns)
+SELECT event_date, event, json_extract(measures, '$.pe.percentile_5y') AS pe_percentile,
+       json_extract(metrics, '$.units.value') AS units, json_extract(metrics, '$.units.period') AS units_period
+FROM checkpoints WHERE symbol = 'AAPL' ORDER BY event_date;
+
+-- the day checkpoints began: events dated before it have no row
+SELECT first_day, recorded_at FROM checkpoint_start;
 
 -- the targets: furthest under first
 SELECT account_key, symbol, rule, target, ROUND(held_value) AS held, ROUND(gap) AS gap, side, ROUND(top) AS top

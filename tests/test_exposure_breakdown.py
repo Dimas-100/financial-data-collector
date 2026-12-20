@@ -137,6 +137,12 @@ def test_brokerage_sector_has_plan_line():
     assert tech.line_pct == pytest.approx(50.0)
 
 
+def test_brokerage_sector_line_is_the_plans_stated_share():
+    rows = _build(plan={"NVDA": 30.0, "LLY": 20.0})
+    assert _pick(rows, "sector", "Technology", base="brokerage").line_pct == pytest.approx(30.0)   # not 60
+    assert _pick(rows, "sector", "Health Care", base="brokerage").line_pct == pytest.approx(20.0)
+
+
 def test_rolled_up_sector_has_no_line():
     tech = _pick(_build(), "sector", "Technology")
     assert tech.line_pct is None
@@ -196,3 +202,23 @@ def test_run_writes_breakdown(store: Store, tmp_path: Path):
     assert msft["direct"] == pytest.approx(300.0)
     assert rows[("asset", "fidelity_rolled_up", "stocks")]["value"] == pytest.approx(2000.0)
     assert {k[0] for k in rows} == {"asset", "sector", "country", "company", "crash", "fee"}
+
+
+def test_brokerage_cash_is_its_own_sector_bucket_never_unclassified():
+    # Found in the final review of the long Portfolio page (2026-12-07): the brokerage's uninvested cash was added to
+    # `unclassified`, so an industry lens read the cash as the account's largest "industry". Cash is its own
+    # bucket with no plan line; `unclassified` is only ever names with no sector on record.
+    book = E.Book(held={"NVDA": 200.0, "SCHD": 700.0, "ZZZZ": 100.0}, cash=500.0, funds=frozenset({"SCHD"}))
+    rows = _build(brokerage=book)
+    cash = _pick(rows, "sector", "cash", base="brokerage")
+    assert cash.value == 500.0
+    assert cash.line_pct is None
+    assert round(cash.pct, 2) == round(100 * 500 / 1500, 2)
+    unclassified = _pick(rows, "sector", "unclassified", base="brokerage")
+    assert unclassified.value == 100.0
+    assert not [r for r in rows if r.dimension == "sector" and r.base == "fidelity_rolled_up" and r.bucket == "cash"]
+
+
+def test_brokerage_with_no_cash_has_no_cash_bucket():
+    rows = _build()
+    assert not [r for r in rows if r.dimension == "sector" and r.bucket == "cash"]

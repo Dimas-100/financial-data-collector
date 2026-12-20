@@ -19,6 +19,13 @@ def test_canonical(raw, want):
     assert S.canonical(raw) == want
 
 
+def test_a_ticker_stem_is_an_upper_case_ticker_and_nothing_else():
+    """The one rule for a file or folder of the investing repo named by a ticker (status files, ledger folders)."""
+    assert [S.ticker_stem(n) for n in ("AAPL", "BRK-B", "BRKB", "BRK.B", "0700.HK")] ==            ["AAPL", "BRK.B", "BRK.B", "BRK.B", "0700.HK"]
+    assert [S.ticker_stem(n) for n in ("KO-close", "AAPL.data", "msft", "Aapl", "", "A B", "KO.B.C", "NOTASYMBOL-x",
+                                       "stray.txt", "AAPL_OLD", None)] == [None] * 11
+
+
 def test_provider_forms():
     assert S.to_tiingo("BRK.B") == "BRK-B"
     assert S.to_yfinance("BRK.B") == "BRK-B"
