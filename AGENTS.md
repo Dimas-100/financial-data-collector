@@ -46,7 +46,8 @@ What a migration did is in its own header (`src/financial_data_collector/migrati
 - **Privacy.** `data/`, `inbox/`, `config.toml`, `.env`, `watchlist.txt` are gitignored and must stay so: this repo
   is public. Fixtures are synthetic: invented account names, invented quantities, widely held symbols only. Never
   paste a real balance, label or credential into code, tests, docs or commit messages. `tests/test_privacy.py` is
-  the gate.
+  the gate. The history before 2026-12-20 (branch `archive/history-2026-12-20`, and older local branches cut from it)
+  holds real amounts and is never pushed; the pre-push hook and the ship guard refuse it. Start every branch from `main`.
 - **A key is never in the repo, the database, a log or a message.** Connections keep keys in the key store (or
   `.env`); every message from a fetcher passes through `connections/redact.py`. Tests use `MemoryKeyStore`;
   `conftest.py` keeps them off the real one.
